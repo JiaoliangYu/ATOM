@@ -463,6 +463,11 @@ jobs:
           AITER_GIT_REF: ${{ inputs.aiter_commit }}
         run: bash .github/scripts/install_aiter_from_ref.sh
 
+      - name: Build ATOM C extensions in checkout
+        run: |
+          docker exec atom-regression bash -lc \
+            "cd /workspace && python3 setup.py build_ext --inplace -b /tmp/atom-build -t /tmp/atom-build"
+
       - name: Launch server
         env:
           SERVER_ARGS: ${{ matrix.cell.server_args }}

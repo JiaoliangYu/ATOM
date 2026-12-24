@@ -167,12 +167,13 @@ def _run(
         )
 
         def group_max_each(values, group, e=engine):
-            if startup_error is not None:
+            kind = "state" if len(values) == 8 else "bounds"
+            if kind == "bounds" and startup_error is not None:
                 raise startup_error
             # The real payload is int64.
             assert all(-(1 << 63) <= v < 1 << 63 for v in values), values
-            values = group.exchange(e.rank, "bounds", e.tick, values)
-            e.events.append(("bounds", e.tick))
+            values = group.exchange(e.rank, kind, e.tick, values)
+            e.events.append((kind, e.tick))
             return tuple(values)
 
         def all_reduce(tensor, *, op, group, e=engine):

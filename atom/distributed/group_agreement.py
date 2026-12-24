@@ -10,12 +10,16 @@ from collections.abc import Sequence
 import torch
 import torch.distributed as dist
 
+from atom.distributed.shm_dp_sync import get_dp_cpu_sync
+
 
 def group_max_each(values: Sequence[int], group) -> tuple[int, ...]:
     """For each position of ``values``, the largest any rank of ``group``
     passed there, in one collective."""
     if group is None:
         return tuple(values)
+    if (sync := get_dp_cpu_sync(group)) is not None:
+        return sync.all_reduce_max_i64(values)
     flags = torch.tensor(list(values), dtype=torch.int64, device="cpu")
     dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group)
     return tuple(int(v) for v in flags.tolist())
