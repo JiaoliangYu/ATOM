@@ -4,7 +4,6 @@
 
 import ctypes
 import dataclasses
-import gc
 import hashlib
 import inspect
 import logging
@@ -12,7 +11,7 @@ import math
 import os
 import time
 from collections import OrderedDict
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial, wraps
 from typing import Any, ClassVar, NamedTuple
@@ -190,7 +189,13 @@ from atom.utils.forward_context import (
     set_forward_context,
     set_kv_cache_data,
 )
-from atom.utils.gc_utils import freeze_gc_heap
+from atom.utils.gc_utils import (
+    activate_worker_gc,
+    freeze_gc_heap,
+    pause_gc,
+    unfreeze_gc_heap,
+    worker_gc_on_step,
+)
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
 from atom.utils.region_graph import (
     ReqGraph,
@@ -1679,6 +1684,7 @@ class ModelRunner:
         if not self.still_running:
             return
         self.still_running = False
+        unfreeze_gc_heap()
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
@@ -2505,7 +2511,10 @@ class ModelRunner:
         The count is returned because `busy_loop` replies only `if out is not
         None` -- an RPC target returning None hangs its `wait_out=True` caller.
         """
-        return freeze_gc_heap(worker_process_name(self.config, self.rank))
+        name = worker_process_name(self.config, self.rank)
+        total = freeze_gc_heap(name)
+        activate_worker_gc(name)
+        return total
 
     def _local_checkpoint_spec(
         self, transfer, slot_bytes: int
@@ -4870,6 +4879,7 @@ class ModelRunner:
             # Mark this slot's GPU work (attention consumed its metadata) done.
             self._record_forward_vars_event()
             self._record_kv_cache_ready(batch)
+            worker_gc_on_step()
             if not pp_non_last and batch.flush_prev:
                 # This step samples nothing and a held request's output is
                 # owed (`ScheduledBatch.flush_prev`): hand back the previous
@@ -4923,6 +4933,7 @@ class ModelRunner:
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
+        worker_gc_on_step()
         return fwd_output
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
@@ -5531,17 +5542,6 @@ class ModelRunner:
         else:
             self._capture_profile_enabled = False
             self.capture_profiler = nullcontext()
-
-        @contextmanager
-        def pause_gc():
-            # No GC during capture: a finalizer's hipModuleUnload aborts it (HIP 900).
-            gc.collect()
-            gc.disable()
-            try:
-                yield
-            finally:
-                gc.enable()
-                gc.collect()
 
         # Serving KV is already allocated. Prime before capture so request
         # graphs can retain the eager cache without a second warmup afterward.
@@ -6247,6 +6247,7 @@ class RapidServeModelRunner(ModelRunner):
 
         self._record_forward_vars_event()
         reset_forward_context()
+        worker_gc_on_step()
         return fwd_output
 
     # ------------------------------------------------------------------
@@ -6595,4 +6596,5 @@ class RapidServeModelRunner(ModelRunner):
         stream.synchronize()
         self._record_kv_cache_ready(batch)
         reset_forward_context()
+        worker_gc_on_step()
         return sampled_cpu

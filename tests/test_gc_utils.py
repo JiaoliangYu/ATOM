@@ -15,17 +15,27 @@ from __future__ import annotations
 
 import gc
 import json
+import weakref
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
+import torch
+from aiter_stub import atom_without_aiter
 
 from atom.utils.gc_utils import (
+    SyncWorkerGCController,
     _owner,
+    activate_worker_gc,
     arm_reclaim_watch,
     freeze_gc_heap,
     gc_census,
+    pause_gc,
     reclaim_watch,
     tune_gc,
     unfreeze_gc_heap,
+    worker_gc_on_idle,
+    worker_gc_on_step,
 )
 
 
@@ -49,8 +59,10 @@ def _leave_gc_as_found():
     was_enabled = gc.isenabled()
     thresholds = gc.get_threshold()
     baseline, warned = gc_utils._reclaim_baseline, gc_utils._reclaim_warned
+    gc_utils._worker_gc_controller = SyncWorkerGCController()
     yield
-    gc.unfreeze()
+    unfreeze_gc_heap()
+    gc_utils._worker_gc_controller = SyncWorkerGCController()
     gc.collect()
     gc.set_threshold(*thresholds)
     gc_utils._reclaim_baseline, gc_utils._reclaim_warned = baseline, warned
@@ -185,6 +197,7 @@ def test_every_serving_frontend_applies_the_gc_policy():
     So the rule is checked rather than the instances: a process that builds an
     engine and then serves has to apply the policy.
     """
+    import ast
     import pathlib
 
     root = pathlib.Path(__file__).resolve().parent.parent / "atom"
@@ -206,6 +219,17 @@ def test_every_serving_frontend_applies_the_gc_policy():
         f"{missing}. Add tune_gc/maybe_attach_gc_debug_callback/freeze_gc_heap "
         f"once startup is done, as atom/entrypoints/openai/api_server.py does."
     )
+    bad = [
+        f"{p.relative_to(root).as_posix()}:{fn}"
+        for p in frontends
+        for n in ast.walk(ast.parse(p.read_text(encoding="utf-8")))
+        if isinstance(n, ast.Call)
+        and (
+            (fn := ast.unparse(n.func)) in ("activate_worker_gc", "gc.disable")
+            or fn.endswith(".activate_worker_gc")
+        )
+    ]
+    assert not bad, f"serving frontends must retain automatic GC: {bad}"
 
 
 def test_a_process_has_exactly_one_name():
@@ -610,3 +634,232 @@ def test_the_free_counters_ride_along():
     assert all("collected" in s for s in census["stats"])
     assert set(census["generations"]) == {"0", "1", "2"}
     assert len(census["thresholds"]) == 3
+
+
+def _dead_cycle(promote_gen: int | None = None):
+    c = _Cycle()
+    if promote_gen is not None:
+        gc.collect(promote_gen)
+    return weakref.ref(c)
+
+
+def test_sync_worker_gc_lifecycle_pause_and_reset(monkeypatch):
+    from atom.utils import gc_utils
+
+    monkeypatch.delenv("ATOM_DISABLE_WORKER_GC", raising=False)
+    monkeypatch.setenv("ATOM_GC_FREEZE", "1")
+    freeze_gc_heap("off")
+    assert not activate_worker_gc("off") and gc.isenabled()
+    unfreeze_gc_heap()
+    monkeypatch.setenv("ATOM_GC_FREEZE", "0")
+    monkeypatch.setenv("ATOM_DISABLE_WORKER_GC", "1")
+    assert freeze_gc_heap("nofreeze") == 0 and not activate_worker_gc("nofreeze")
+    ctrl = gc_utils._worker_gc_controller
+    assert not ctrl._active and gc.isenabled()
+    monkeypatch.setenv("ATOM_GC_FREEZE", "1")
+    assert not activate_worker_gc("unfrozen") and gc.isenabled()
+
+    pre_r = _dead_cycle()
+    with pause_gc():
+        assert not gc.isenabled() and pre_r() is None
+        post_r = _dead_cycle()
+        assert post_r() is not None
+    assert gc.isenabled() and post_r() is None
+    gc.disable()
+    with pause_gc():
+        assert not gc.isenabled()
+    assert not gc.isenabled()
+    gc.enable()
+
+    monkeypatch.setenv("ATOM_GC_SYNC_INTERVAL_STEPS", "2")
+    monkeypatch.setenv("ATOM_GC_IDLE_INTERVAL_S", "5.0")
+    assert freeze_gc_heap("w") > 0 and gc.isenabled()
+    with pause_gc():
+        assert activate_worker_gc("w") is True
+    assert ctrl._active and not gc.isenabled()
+    assert (ctrl.sync_interval_steps, ctrl.idle_interval_s) == (2, 5.0)
+    assert worker_gc_on_step() == 0 and ctrl._step_count == 1
+    worker_gc_on_step()
+    assert (ctrl._step_count, ctrl._periodic_sweeps) == (2, 1)
+    assert worker_gc_on_idle(ctrl._last_idle_mono + 1.0) == 0
+    gc.enable()
+    assert activate_worker_gc("w") is True and not gc.isenabled()
+    assert ctrl._step_count == 2
+    ctrl._last_idle_mono -= 10.0
+    cyc_r = [_dead_cycle() for _ in range(300)]
+    assert worker_gc_on_idle() > 0 and all(x() is None for x in cyc_r)
+    unfreeze_gc_heap()
+    assert not ctrl._active and gc.isenabled()
+    state = (ctrl._step_count, ctrl._periodic_sweeps, ctrl._idle_sweeps)
+    assert state == (0, 0, 0) and ctrl._last_idle_mono == 0.0
+    monkeypatch.setenv("ATOM_GC_FREEZE", "0")
+    assert freeze_gc_heap("reinit") == 0 and not activate_worker_gc("reinit")
+
+
+def test_sync_worker_gc_periodic_and_idle_sweeps():
+    kw = {"sync_interval_steps": 4, "idle_interval_s": 60.0, "gen1_every": 2}
+    ctrl = SyncWorkerGCController(**kw, gen2_every=4, idle_min_gen0_count=64)
+    with pytest.raises(ValueError, match="sync_interval_steps"):
+        ctrl.activate("bad", sync_interval_steps=0)
+    for bad_s in (-0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="idle_interval_s"):
+            ctrl.activate("bad", idle_interval_s=bad_s)
+    assert ctrl.on_step() == 0 and ctrl.on_idle(99.0) == 0
+    assert ctrl.activate("dp0") and not gc.isenabled()
+    g2_r = _dead_cycle(2)
+    g1_r = _dead_cycle(0)
+    g0_r = _dead_cycle()
+    assert [ctrl.on_step() for _ in range(3)] == [0, 0, 0] and g0_r() is not None
+    assert ctrl.on_step() > 0 and g0_r() is None and g1_r() is not None
+    assert [ctrl.on_step() for _ in range(3)] == [0, 0, 0]
+    assert ctrl.on_step() > 0 and g1_r() is None and g2_r() is not None
+    for _ in range(7):
+        ctrl.on_step()
+    assert g2_r() is not None
+    assert ctrl.on_step() > 0 and g2_r() is None and ctrl._periodic_sweeps == 4
+
+    ctrl.activate("off", idle_interval_s=0.0)
+    cr = [_dead_cycle() for _ in range(80)]
+    assert ctrl.on_idle(ctrl._last_idle_mono + 100.0) == 0 and cr[0]() is not None
+    ctrl.activate("idle", idle_interval_s=5.0)
+    gc.collect(2)
+    t0 = ctrl._last_idle_mono
+    assert ctrl.on_idle(t0 + 2.0) == 0 and ctrl.on_idle(t0 + 6.0) == 0
+    br = [_dead_cycle() for _ in range(80)]
+    assert ctrl.on_idle(t0 + 8.0) == 0 and ctrl._idle_sweeps == 0
+    assert ctrl.on_idle(t0 + 12.0) > 0 and all(x() is None for x in br)
+    gc.collect(2)
+    i1_r = _dead_cycle(0)
+    assert ctrl.on_idle(t0 + 18.0) > 0 and i1_r() is None
+    i2_r = _dead_cycle(2)
+    gc.collect(1)
+    assert ctrl.on_idle(t0 + 24.0) == 0 and i2_r() is not None
+    assert ctrl.on_idle(t0 + 30.0) > 0 and i2_r() is None and ctrl._idle_sweeps == 4
+
+
+def test_sync_worker_gc_engine_and_runner_wiring(monkeypatch):
+    def noop(*_a, **_k):
+        return None
+
+    def stub(names="", **kw):
+        return SimpleNamespace(**dict.fromkeys(names.split(), noop), **kw)
+
+    with atom_without_aiter() as load:
+        ec = load("atom.model_engine.engine_core")
+        pp = load("atom.model_engine.pp_engine_core")
+        mr = load("atom.model_engine.model_runner")
+        ev: list[tuple] = []
+        monkeypatch.setattr(ec, "freeze_gc_heap", lambda n: ev.append(("f", n)))
+        monkeypatch.setattr(ec, "activate_worker_gc", lambda n: ev.append(("a", n)))
+        rm = stub(call_func=lambda f, wait_out=False: ev.append(("r", f, wait_out)))
+        ec.EngineCore._freeze_after_startup(stub(_process_name="EC0", runner_mgr=rm))
+        assert ev == [("f", "EC0"), ("a", "EC0"), ("r", "freeze_gc_heap", True)]
+
+        ev.clear()
+        monkeypatch.setattr(pp, "worker_gc_on_step", lambda: ev.append(("s",)) or 0)
+        monkeypatch.setattr(pp, "worker_gc_on_idle", lambda t=None: ev.append(("i", t)))
+        monkeypatch.setattr(pp.time, "monotonic", lambda: 9.0)
+        monkeypatch.setattr(pp.time, "sleep", noop)
+        monkeypatch.setattr(pp.tracing, "record_forward", noop)
+
+        b_pp = stub(req_ids=[1], produces_output=lambda: True)
+        b_pp.connector_meta_output = None
+        sched_seq = iter([None, (b_pp, []), (b_pp, []), None])
+        in_flight: list = []
+        retire = iter([0, 0, 1, 1]).__next__
+        h_ns = "_report_held_kv_work _advance_idle_kv_transfer _wait_for_input "
+        h_ns += "_poll_kv_transfer_progress _poll_dynamic_chunking_calibration "
+        h_ns += "_drain_kv_work_at_exit"
+        s_ns = "heartbeat_throughput publish_kv_events shutdown_kv_events "
+        s_ns += "close_kv_connector mark_pp_inflight take_rejected"
+        sched = stub(s_ns, kv_connector=None, metrics=stub("record_forward"))
+        sched.schedule = lambda: next(sched_seq)
+        sched.is_finished = iter([False, False, True]).__next__
+        uh = stub("process_queue push_metrics")
+        head = stub(h_ns, utility_queue=None, utility_handler=uh, scheduler=sched)
+        head.__dict__.update(_in_flight=in_flight, pp_max_inflight=2)
+        head.__dict__.update(kv_transfer_enabled=False, _stages_push_load_terminals=0)
+        head.has_pending_kv_work = lambda: False
+        head.runner_mgr = stub("call_func")
+        head.pp_transport = stub("send_metadata")
+        head.pull_and_process_input_queue = iter([False] * 6 + [True]).__next__
+        head._is_engine_held = iter([True] + [False] * 5).__next__
+        head._collect_pp_completions = lambda _ms: [
+            in_flight.pop(0) for _ in range(retire())
+        ]
+        head._pp_head_step = pp.PPEngineCoreProc._pp_head_step.__get__(head)
+        head._run_then_publish_kv_events = lambda fn: fn()
+        pp.PPEngineCoreProc._head_busy_loop(head)
+        assert ev == [("i", 9.0), ("i", 9.0), ("s",), ("s",), ("i", 9.0)]
+
+        ev.clear()
+        monkeypatch.setattr(pp.time, "monotonic", lambda: 7.0)
+        b_ds = stub("produces_output", pp_completion_ack=False, req_ids=[1])
+        rx = iter([None, b_ds])
+        ds_ns = "_report_held_kv_work _poll_and_send_kv_status push_metrics"
+        ds_sched = stub("close_kv_connector", kv_connector=None)
+        ds = stub(ds_ns, utility_queue=None, utility_handler=uh, scheduler=ds_sched)
+        ds.__dict__.update(is_last=False, kv_transfer_enabled=False)
+        ds._report_last_stage = lambda u: u.clear()
+        ds.pull_and_process_input_queue = iter([False, False, False, True]).__next__
+        ds._is_engine_held = iter([True, False, False]).__next__
+        ds.pp_transport = stub(recv_metadata=lambda **_k: next(rx))
+        ds.runner_mgr = stub(call_func=lambda *_a, **_k: "ok")
+        pp.PPEngineCoreProc._downstream_busy_loop(ds)
+        assert ev == [("i", 7.0), ("i", 7.0), ("s",)]
+
+        ev.clear()
+        mp = {"freeze_gc_heap": lambda n: ev.append(("f", n)) or 42}
+        mp["activate_worker_gc"] = lambda n: ev.append(("a", n))
+        mp["unfreeze_gc_heap"] = lambda: ev.append(("u",))
+        mp["worker_gc_on_step"] = lambda: ev.append(("s",)) or 0
+        mp["get_pp_group"] = lambda: stub(world_size=1, is_last_rank=True)
+        mp["get_forward_context"] = lambda: stub(spec_decode_metadata=None)
+        mp.update(get_kvconnector=noop, destroy_dist_env=noop)
+        mp.update(reset_forward_context=noop, prepare_token_constraints=noop)
+        for k, fn in mp.items():
+            monkeypatch.setattr(mr, k, fn)
+        monkeypatch.setattr(mr.torch.cuda, "empty_cache", noop)
+        monkeypatch.setattr(mr.torch.cuda, "stream", lambda _s: nullcontext())
+        cur_s = stub("wait_event synchronize")
+        monkeypatch.setattr(mr.torch.cuda, "current_stream", lambda: cur_s)
+
+        r = mr.RapidServeModelRunner.__new__(mr.RapidServeModelRunner)
+        r_ns = "_advance_forward_vars _gate_staging_reuse _mark_staging_h2d_enqueued "
+        r_ns += "_settle_target_pcp_split _finish_pp_aux _kv_after_forward "
+        r_ns += "_record_forward_vars_event _record_kv_cache_ready"
+        pcfg = stub(pipeline_parallel_rank=0, data_parallel_size=1)
+        pcfg.data_parallel_rank = 0
+        cfg = stub(pipeline_parallel_size=1, enable_expert_parallel=False)
+        cfg.parallel_config = pcfg
+        r.__dict__.update(dict.fromkeys(r_ns.split(), noop), rank=0, config=cfg)
+        r.__dict__.update(still_running=True, vision_embeddings={}, profiler=None)
+        r.__dict__.update(structured_compile_executor=None, attn_metadata_builder=None)
+        r.__dict__.update(eplb_manager=None, spec_status_deferred=False)
+        r.__dict__.update(_dp_draft_lockstep_active=lambda: False)
+        r.postprocess = lambda *_, **__: "out"
+        z1, z48 = torch.zeros(1, dtype=torch.int64), torch.zeros((1, 8))
+        r.prepare_model = lambda _b: (z1, torch.zeros(1), None, None, True, False)
+        r.run_model = lambda _i, _b: torch.zeros((1, 4))
+        r.compute_logits, r.run_lm_head = (lambda _h: z48), (lambda *_: (None, z48))
+        r.sampler = lambda *_, **__: torch.tensor([3], dtype=torch.int32)
+        r._decode_streams, r._prefill_streams = {1.0: stub("wait_event")}, None
+        r._done_event = r._model_fwd_event = stub("record")
+        assert mr.ModelRunner.freeze_gc_heap(r) == 42
+        assert ev == [("f", "TP0"), ("a", "TP0")]
+        ev.clear()
+        b_out = stub(produces_output=lambda: True, flush_prev=False, temperatures=[0.0])
+        b_out.__dict__.update(
+            cu_stream_fraction=1.0, required_channel=None, state_maintenance_ops=None
+        )
+        b_mid = stub(
+            produces_output=lambda: False,
+            flush_prev=False,
+            req_ids=[1],
+            state_maintenance_ops=None,
+        )
+        assert mr.ModelRunner.forward(r, b_out) == "out"
+        mr.ModelRunner.forward(r, b_mid)
+        assert r.forward(b_out) == "out" and r.prefill_forward(b_out) == [3]
+        r.exit()
+        assert ev == [("s",), ("s",), ("s",), ("s",), ("u",)]
