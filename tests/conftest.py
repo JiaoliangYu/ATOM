@@ -383,6 +383,12 @@ def req_graph_recordings(monkeypatch):
 
         return mark(value)
 
+    def record(self, forward, args=(), kwargs=None, key=None, phase=None):
+        out = forward(*(args or ()), **(kwargs or {}))
+        recordings.add(key, out)
+        return out
+
+    monkeypatch.setattr(ReqGraph, "record", record)
     monkeypatch.setattr(ReqGraph, "has", lambda self, key, phase=None: key in held)
     monkeypatch.setattr(ReqGraph, "replay", lambda self, key=None, **_: held[key]())
     monkeypatch.setattr(ReqGraph, "release_graphs", release_graphs)

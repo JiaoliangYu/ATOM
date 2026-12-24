@@ -338,6 +338,8 @@ class TokenLocations(NamedTuple):
 
 
 class tokenIDProcessor:
+    _draft_ids_buf: torch.Tensor | None = None
+
     def __init__(
         self,
         runner: "ModelRunner",
@@ -950,23 +952,47 @@ class tokenIDProcessor:
             )
         return self.input_ids.gpu[:total_tokens], locs
 
+    def take_prev_draft_ids(self) -> np.ndarray:
+        token_ids = self.recv_draft_token_ids()
+        return (
+            token_ids if self.prev_req_ids is not None else np.array([], dtype=np.int32)
+        )
+
+    def init_draft_ids_hold(self) -> None:
+        width = max(self.draft_tokens_per_seq, self.num_spec_tokens, 1)
+        self._draft_ids_buf = torch.zeros(
+            (self._output_request_capacity, width),
+            dtype=torch.int32,
+            device=self.runner.device,
+        )
+
+    def preserve_draft_ids(self) -> None:
+        """Snapshot owed `draft_token_ids` once before an `align_only` DP
+        middle-chunk pass can overwrite a shared drafter output buffer."""
+        src = self.draft_token_ids
+        if src is None:
+            return
+        buf = self._draft_ids_buf
+        if src.data_ptr() == buf.data_ptr():
+            return
+        held = buf[: src.shape[0], : src.shape[1]]
+        held.copy_(src)
+        self.draft_token_ids = held
+
+    def queue_draft_ids(self, draft_token_ids: torch.Tensor) -> None:
+        self.draft_token_ids = draft_token_ids
+        self.pre_num_decode_token_per_seq = self.num_spec_tokens + 1
+        self.send_draft_token_ids_to_cpu(draft_token_ids)
+
     def prepare_draft_ids(
         self, batch: ScheduledBatch, draft_token_ids: torch.Tensor
     ) -> np.ndarray:
         if not self.is_deferred_out:
             # propose() builds this on the drafter's device; the scheduler wants
             # host rows.
-            ret = draft_token_ids.cpu().numpy()
-        else:
-            self.draft_token_ids = draft_token_ids
-            self.pre_num_decode_token_per_seq = self.num_spec_tokens + 1
-            token_ids = self.recv_draft_token_ids()
-            self.send_draft_token_ids_to_cpu(draft_token_ids)
-            ret = (
-                token_ids
-                if self.prev_req_ids is not None
-                else np.array([], dtype=np.int32)
-            )
+            return draft_token_ids.cpu().numpy()
+        ret = self.take_prev_draft_ids()
+        self.queue_draft_ids(draft_token_ids)
         return ret
 
 
@@ -1040,6 +1066,43 @@ def _step_sampling(
     )
 
 
+_UNARMED = object()
+
+
+class _PostReplyDraft:
+    """Step-RPC post-reply drafter gate and active reply sink."""
+
+    __slots__ = ("blocks_prefill", "draft_inputs", "eligible", "replied", "reply")
+
+    def __init__(self, runner: "ModelRunner") -> None:
+        self.reply: Any = _UNARMED
+        self.replied = False
+        self.draft_inputs: tuple | None = None
+        self.blocks_prefill = False
+        if type(runner) is not ModelRunner or "drafter" not in vars(runner):
+            self.eligible = False
+            return
+        drafter = runner.drafter
+        tp = runner.tokenID_processor
+        if (
+            not tp.is_deferred_out
+            or tp.is_pd_producer
+            or runner._final_chunk_ready is not None
+            or runner._kv_pool_memory_provider.shares_blocks
+            or drafter.context_kv_only
+            or drafter.verify_scheduler is not None
+            or not envs.ATOM_POST_REPLY_DRAFTER
+        ):
+            self.eligible = False
+            return
+        connector = get_kvconnector()
+        self.blocks_prefill = connector is not None and (
+            callable(getattr(connector, "publish_prefill_chunks", None))
+            or callable(getattr(connector, "record_kv_cache_ready", None))
+        )
+        self.eligible = True
+
+
 class ModelRunner:
     # Post-forward state stores issued so far: picks their descriptor slot.
     _post_forward_steps = 0
@@ -1060,6 +1123,8 @@ class ModelRunner:
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
+    _kv_pool_memory_provider: Any = None
+    _post_reply_draft: _PostReplyDraft | None = None
     _enforce_eager: bool = False
     graphs_off: bool = False
 
@@ -1225,9 +1290,7 @@ class ModelRunner:
                 )
             )
             # A block drafter's width reads the loaded draft model's window.
-            self.tokenID_processor.draft_tokens_per_seq = (
-                self.drafter.draft_tokens_per_seq
-            )
+            self._bind_drafter_token_processor()
             # NOTE: aux-hidden-state capture is armed AFTER the optional TBO wrap
             # below, so the drafter's capture hook lands on the object whose
             # forward returns the final (concatenated) output. See arm_aux_capture.
@@ -4324,6 +4387,8 @@ class ModelRunner:
         lm_head_output: LmHeadOutput,
         # the forward's (`run_model`): the drafter's input
         hidden_states: torch.Tensor | None,
+        *,
+        defer_draft: bool = False,
     ) -> ScheduledBatchOutput:
         spec_decode_metadata = get_forward_context().spec_decode_metadata
         bs = batch.total_seqs_num
@@ -4505,11 +4570,19 @@ class ModelRunner:
                     spec_counts, ready=self.forward_done_event
                 )
                 self.tokenID_processor.prev_token_ids = next_token_ids
-                # A producer that skips propose keeps the bookkeeping above:
-                # its next step reads `prev_token_ids` like any other's.
-                draft_token_ids = self._draft_or_commit(
-                    batch, hidden_states, next_token_ids, num_reject_tokens, anchors
-                )
+                if defer_draft:
+                    draft_token_ids = self.tokenID_processor.take_prev_draft_ids()
+                    self._post_reply_draft.draft_inputs = (
+                        next_token_ids,
+                        num_reject_tokens,
+                        anchors,
+                    )
+                else:
+                    # A producer that skips propose keeps the bookkeeping above:
+                    # its next step reads `prev_token_ids` like any other's.
+                    draft_token_ids = self._draft_or_commit(
+                        batch, hidden_states, next_token_ids, num_reject_tokens, anchors
+                    )
 
             elif prev_batch is not None:
                 prev_rejected_num = np.zeros(prev_batch.total_seqs_num, dtype=np.int32)
@@ -4679,6 +4752,30 @@ class ModelRunner:
         if callable(callback):
             callback(req_ids)
 
+    def _bind_drafter_token_processor(self) -> None:
+        tp = self.tokenID_processor
+        tp.draft_tokens_per_seq = self.drafter.draft_tokens_per_seq
+        if tp.is_deferred_out and self._dp_draft_lockstep_active():
+            tp.init_draft_ids_hold()
+
+    def forward_step_rpc(self, batch: ScheduledBatch, primary_output: Any) -> Any:
+        """Run one top-level `forward` step RPC, replying before deferred drafting."""
+        state = self._post_reply_draft
+        if state is None and self._kv_pool_memory_provider is not None:
+            state = _PostReplyDraft(self)
+            self._post_reply_draft = state
+        if state is None or not state.eligible:
+            return self.forward(batch)
+        state.reply = primary_output
+        state.replied = False
+        try:
+            out = self.forward(batch)
+            return None if state.replied else out
+        finally:
+            state.reply = _UNARMED
+            state.replied = False
+            state.draft_inputs = None
+
     def _settle_target_pcp_split(self) -> None:
         """Snapshot the target forward's `pcp_split` before drafting clears it.
         Call right after `run_model`."""
@@ -4690,6 +4787,11 @@ class ModelRunner:
     @torch.inference_mode()
     @with_eplb_forward_monitor
     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
+        state = self._post_reply_draft
+        reply = _UNARMED
+        if state is not None and state.reply is not _UNARMED:
+            reply = state.reply
+            state.reply = _UNARMED
         # Make this forward's staging buffers safe to overwrite before
         # prepare_inputs writes them: rotate to a free slot if there is a ring,
         # otherwise wait out the previous forward's copies.
@@ -4788,12 +4890,35 @@ class ModelRunner:
         sampling = _step_sampling(
             batch, temperatures, top_ks, top_ps, all_greedy, needs_independent_noise
         )
+        defer_draft = reply is not _UNARMED and not (
+            batch.total_seqs_num_prefill > 0 and state.blocks_prefill
+        )
         fwd_output = self.postprocess(
             batch,
             sampling,
             self.run_lm_head(batch, hidden_states, sampling),
             hidden_states,
+            defer_draft=defer_draft,
         )
+        if defer_draft and state.draft_inputs is not None:
+            draft_inputs = state.draft_inputs
+            state.draft_inputs = None
+            if reply is not None:
+                reply.send(fwd_output)
+            state.replied = True
+            prof_ctx = (
+                record_function("ATOM::post_reply_draft")
+                if self.profiler is not None
+                else nullcontext()
+            )
+            try:
+                with prof_ctx:
+                    self._draft_or_commit(
+                        batch, hidden_states, *draft_inputs, queue_only=True
+                    )
+            except BaseException:
+                reset_forward_context()
+                raise
 
         reset_forward_context()
         self._record_forward_vars_event()
@@ -4979,7 +5104,14 @@ class ModelRunner:
             )
 
     def _draft_or_commit(
-        self, batch, hidden_states, next_token_ids, num_reject_tokens, anchors
+        self,
+        batch,
+        hidden_states,
+        next_token_ids,
+        num_reject_tokens,
+        anchors,
+        *,
+        queue_only: bool = False,
     ):
         """This step's drafts; a context-only producer only commits the target
         step and returns None."""
@@ -4988,7 +5120,7 @@ class ModelRunner:
             return None
         # Mid-prompt sequences get their anchor corrected inside
         # propose_draft_token_ids, from `batch.next_token_ids`.
-        return self.propose_draft_token_ids(
+        args = (
             batch,
             self._draft_input_ids(batch, hidden_states),
             hidden_states,
@@ -4996,6 +5128,9 @@ class ModelRunner:
             num_reject_tokens,
             anchors,
         )
+        if queue_only:
+            return self.propose_draft_token_ids(*args, queue_only=True)
+        return self.propose_draft_token_ids(*args)
 
     def _commit_target_step(self, batch: ScheduledBatch, anchors):
         """Commit the target's tentative step at each request's anchor row and
@@ -5022,6 +5157,8 @@ class ModelRunner:
         num_reject_tokens: torch.Tensor,
         anchors: torch.Tensor | None,
         align_only: bool = False,
+        *,
+        queue_only: bool = False,
     ):
         """`align_only` runs the draft purely for its DP collectives.
 
@@ -5061,6 +5198,8 @@ class ModelRunner:
         # the pass rewrites the buffers the previous step's draft ids may
         # still be read from; a forward later, that copy is long done
         self.tokenID_processor.await_draft_ids_copy(torch.cuda.current_stream())
+        if align_only:
+            self.tokenID_processor.preserve_draft_ids()
         draft_token = self.drafter.propose(
             target_token_ids=input_ids,
             target_positions=positions,
@@ -5086,6 +5225,9 @@ class ModelRunner:
             # rows get full-width drafts until their first decode proposal.
             first = batch.total_seqs_num_prefill if batch.is_mixed else 0
             verify_scheduler.record_ell(batch.req_ids[first : batch.total_seqs_num])
+        if queue_only:
+            self.tokenID_processor.queue_draft_ids(draft_token)
+            return None
         return self.tokenID_processor.prepare_draft_ids(batch, draft_token)
 
     def start_capture_profiler(self):

@@ -359,8 +359,9 @@ def test_a_replay_hands_back_a_value_not_the_recordings_own_storage(
 
     ids = torch.full((4, 3), 9, dtype=torch.int32)
     conf = torch.zeros(4, 3)
-    g = _graph(epilogue=lambda out, running_bs, **rows: out, capture_epilogue=True)
-    req_graph_recordings.add(4, (ids, conf))
+    kw = {"epilogue": lambda out, running_bs, **rows: out, "capture_epilogue": True}
+    g = _graph(forward=lambda running_bs, **rows: (ids, conf), **kw)
+    g.warmup(4)
 
     got_ids, got_conf = g.run(
         4, **g.stage(4, {"row": torch.zeros(4, dtype=torch.int32)})
@@ -383,8 +384,9 @@ def test_a_replay_hands_back_an_output_the_forward_owns_without_a_copy(
     ids = torch.full((4, 3), 9, dtype=torch.int32)
     conf = torch.zeros(4, 3)
     req_graph_recordings.owned.append(ids)
-    g = _graph(epilogue=lambda out, running_bs, **rows: out, capture_epilogue=True)
-    req_graph_recordings.add(4, (ids, conf))
+    kw = {"epilogue": lambda out, running_bs, **rows: out, "capture_epilogue": True}
+    g = _graph(forward=lambda running_bs, **rows: (ids, conf), **kw)
+    g.warmup(4)
 
     got_ids, got_conf = g.run(
         4, **g.stage(4, {"row": torch.zeros(4, dtype=torch.int32)})
@@ -486,3 +488,83 @@ def test_unsupported_capture_still_warms_both_halves(monkeypatch):
     assert g.warmup(2) is None
     assert calls == ["backbone", "head"]
     assert not g.is_captured(2)
+
+
+@pytest.mark.parametrize("ladder", [(8, 4), (4, 8)])
+def test_single_max_batch_two_slot_ring_slices_and_releases(
+    req_graph_recordings, monkeypatch, ladder
+):
+    from atom.spec_decode.draft_graph import _grow_ring_slot
+
+    monkeypatch.setenv("ATOM_DRAFT_CUDAGRAPH", "1")
+    i32, owned = torch.int32, torch.zeros((8, 3), dtype=torch.float32)
+    req_graph_recordings.owned.append(owned)
+    pools = {4: torch.ones((4, 3), dtype=i32), 8: torch.full((8, 3), 2, dtype=i32)}
+    kw = {"epilogue": lambda o, bs, **_r: o, "capture_epilogue": True}
+    g = _graph(forward=lambda bs, **_r: (pools[bs], owned), **kw)
+    with torch.inference_mode():
+        for bs in ladder:
+            g.warmup(bs)
+        (s0, n0), (s1, n1) = g._out_ring
+        assert (n0, n1, s0.shape, s1.shape) == (None, None, (8, 3), (8, 3))
+        assert s0.data_ptr() != s1.data_ptr()
+        assert _grow_ring_slot(s0, torch.zeros((4, 5), dtype=i32), 1).shape == (4, 5)
+        z4, z8 = {"row": torch.zeros(4, dtype=i32)}, {"row": torch.zeros(8, dtype=i32)}
+        pools[4].fill_(11)
+        out0, c0 = g.run(4, **g.stage(4, z4))
+        pools[8].fill_(22)
+        out1, c1 = g.run(8, **g.stage(8, z8))
+        assert (out0.shape, out1.shape) == ((4, 3), (8, 3)) and c0 is owned is c1
+        assert (out0.data_ptr(), out1.data_ptr()) == (s0.data_ptr(), s1.data_ptr())
+        assert (int(out0[0, 0]), int(out1[7, 2])) == (11, 22)
+    pools[4].fill_(33)
+    out2, _ = g.run(4, **g.stage(4, {"row": torch.zeros(4, dtype=i32)}))
+    assert (out2.data_ptr(), int(out2[0, 0])) == (s0.data_ptr(), 33)
+    g.release_graphs()
+    assert g._out_ring is None and g._out_slot == 0
+
+
+@pytest.mark.parametrize("ladder", [(4, 8), (8, 4)])
+def test_mixed_clones_and_none_outputs_preserve_ring_buffers(
+    req_graph_recordings, monkeypatch, ladder
+):
+    monkeypatch.setenv("ATOM_DRAFT_CUDAGRAPH", "1")
+    i32 = torch.int32
+    owned_ids = torch.full((8, 3), 99, dtype=i32)
+    req_graph_recordings.owned.append(owned_ids)
+    pool_ids = torch.ones((4, 3), dtype=i32)
+    pool_conf = torch.full((4, 3), 0.5, dtype=torch.float32)
+
+    def fwd(bs, **_r):
+        if bs == 4:
+            return (pool_ids, pool_conf)
+        return (owned_ids, None)
+
+    g = _graph(forward=fwd, epilogue=lambda o, bs, **_r: o, capture_epilogue=True)
+    with torch.inference_mode():
+        for bs in ladder:
+            g.warmup(bs)
+        (id0, cf0), (id1, cf1) = g._out_ring
+        assert (id0.shape, cf0.shape, id1.shape, cf1.shape) == (
+            (4, 3),
+            (4, 3),
+            (4, 3),
+            (4, 3),
+        )
+        z4, z8 = {"row": torch.zeros(4, dtype=i32)}, {"row": torch.zeros(8, dtype=i32)}
+        pool_ids.fill_(7)
+        pool_conf.fill_(0.25)
+        a_ids, a_cf = g.run(4, **g.stage(4, z4))
+        b_ids, b_cf = g.run(8, **g.stage(8, z8))
+        assert (int(a_ids[0, 0]), float(a_cf[0, 0])) == (7, 0.25)
+        assert b_ids is owned_ids and b_cf is None
+        pool_ids.fill_(8)
+        pool_conf.fill_(0.75)
+        c_ids, c_cf = g.run(4, **g.stage(4, z4))
+        pool_ids.fill_(9)
+        pool_conf.fill_(1.0)
+        d_ids, d_cf = g.run(4, **g.stage(4, z4))
+        assert (int(c_ids[0, 0]), float(c_cf[0, 0])) == (8, 0.75)
+        assert (int(d_ids[0, 0]), float(d_cf[0, 0])) == (9, 1.0)
+        assert a_ids.data_ptr() == id0.data_ptr() == c_ids.data_ptr()
+        assert d_ids.data_ptr() == id1.data_ptr() and d_cf.data_ptr() == cf1.data_ptr()

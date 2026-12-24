@@ -1291,6 +1291,12 @@ def test_propose_replays_at_the_agreed_batch_even_when_it_had_to_pad(
         torch.full((48, p.mtp_k), 9, dtype=torch.int32),
         torch.zeros(48, p.mtp_k),
     )
+    with monkeypatch.context() as m:
+        m.setenv("ATOM_DRAFT_CUDAGRAPH", "1")
+        m.setattr(p.block, "warmup_inputs", None)
+        m.setattr(p.block, "forward", lambda *a, **k: None)
+        m.setattr(p.block, "epilogue", lambda *a, **k: recorded)
+        p.block.warmup(48)
     replays = []
     req_graph_recordings.add(48, recorded, on_replay=lambda: replays.append(1))
     fc = _stub_forward_context(scheduled_bs=44, target_bs=48)
