@@ -18,19 +18,55 @@ import torch
 
 from atom.model_engine.sequence import new_block_table
 from atom.utils import CpuGpuBuffer
+from atom.utils import block_tables as _block_tables
 from atom.utils.block_tables import block_table_state
 from atom.utils.h2d import PublicationError, PublicationOwner, RowPlan, gather_rows
 from tests.block_table_churn import decode_churn, ids
 
+# Capture the unmodified production defaults before the autouse fixture runs.
+_DEFAULT_WHOLE_PREFIX_BYTES = _block_tables.WHOLE_PREFIX_BYTES
+_DEFAULT_LEGACY_WHOLE_PREFIX_BYTES = _block_tables.LEGACY_WHOLE_PREFIX_BYTES
+_DEFAULT_PLAN_MAX_CHANGED_FRACTION = _block_tables.PLAN_MAX_CHANGED_FRACTION
+_DEFAULT_MIN_PLAN_SAVED_BYTES = _block_tables.MIN_PLAN_SAVED_BYTES
+_DEFAULT_PLAN_BYTE_COST_FACTOR = _block_tables.PLAN_BYTE_COST_FACTOR
+_DEFAULT_BYTE_BUDGET_ARCHES = _block_tables.BYTE_BUDGET_ARCHES
+_DEFAULT_BYTE_BUDGET_MAX_ROWS = _block_tables.BYTE_BUDGET_MAX_ROWS
+_DEFAULT_BYTE_BUDGET_MAX_COLUMNS = _block_tables.BYTE_BUDGET_MAX_COLUMNS
+
+
+def _restore_production_defaults(monkeypatch):
+    """Undo `_plan_every_table` so real production defaults govern staging."""
+    monkeypatch.setattr(
+        _block_tables, "WHOLE_PREFIX_BYTES", _DEFAULT_WHOLE_PREFIX_BYTES
+    )
+    monkeypatch.setattr(
+        _block_tables,
+        "LEGACY_WHOLE_PREFIX_BYTES",
+        _DEFAULT_LEGACY_WHOLE_PREFIX_BYTES,
+    )
+    monkeypatch.setattr(
+        _block_tables,
+        "PLAN_MAX_CHANGED_FRACTION",
+        _DEFAULT_PLAN_MAX_CHANGED_FRACTION,
+    )
+    monkeypatch.setattr(
+        _block_tables, "MIN_PLAN_SAVED_BYTES", _DEFAULT_MIN_PLAN_SAVED_BYTES
+    )
+    monkeypatch.setattr(
+        _block_tables, "PLAN_BYTE_COST_FACTOR", _DEFAULT_PLAN_BYTE_COST_FACTOR
+    )
+
 
 @pytest.fixture(autouse=True)
 def _plan_every_table(monkeypatch):
-    """These tables are small and often change most rows; plan them anyway
-    (`WHOLE_PREFIX_BYTES`, `PLAN_MAX_CHANGED_FRACTION`)."""
+    """These tables are small and often change most rows; plan them anyway."""
     from atom.utils import block_tables
 
     monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 0)
+    monkeypatch.setattr(block_tables, "LEGACY_WHOLE_PREFIX_BYTES", 0)
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 1.0)
+    monkeypatch.setattr(block_tables, "MIN_PLAN_SAVED_BYTES", 0)
+    monkeypatch.setattr(block_tables, "PLAN_BYTE_COST_FACTOR", 1.0)
 
 
 class _Group:
@@ -364,17 +400,18 @@ def test_a_table_whose_columns_are_not_whole_words_gets_no_plan():
 
 
 def test_a_step_that_changes_most_rows_goes_up_whole(monkeypatch):
-    """With the real rules: a step that changed more than half of the rows
-    goes up whole but stays recorded, so the next quieter step plans (a
-    changed fraction swinging around one half keeps planning); two such steps
-    in a row leave the tracking, and a step that changed at most half of the
-    rows enters it again (from unknown), then plans single rows."""
+    """With the real rules: a step whose changed rows exceed half of the
+    prefix bytes goes up whole but stays recorded, so the next quieter step
+    plans (a byte fraction swinging around one half keeps planning); two such
+    steps in a row leave the tracking, and a step within the byte budget enters
+    it again (from unknown), then plans single rows."""
     from atom.utils import block_tables
 
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
     monkeypatch.setattr(block_tables, "BUSY_STEPS_TO_LEAVE", 2)
     table, device, group, state = _setup(8, 64)
-    rows = [new_block_table([i + 1]) for i in range(8)]
+    # Near-full-width rows so changing 6 of 8 rows exceeds 50% of prefix bytes.
+    rows = [new_block_table(list(range(1, 50))) for _ in range(8)]
 
     def step(changed):
         for i in changed:
@@ -417,7 +454,7 @@ def test_an_idle_step_resets_the_changed_row_count(monkeypatch):
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
     monkeypatch.setattr(block_tables, "BUSY_STEPS_TO_LEAVE", 2)
     table, device, group, state = _setup(8, 64)
-    rows = [new_block_table([i + 1]) for i in range(8)]
+    rows = [new_block_table(list(range(1, 50))) for _ in range(8)]
     step = functools.partial(_tracked_step, state, group, table, device, rows)
     step([], 8)  # new rows: busy, untracked
     step([0], 8)  # enter
@@ -434,8 +471,8 @@ def test_a_busy_busy_quiet_cycle_keeps_planning(monkeypatch):
     from atom.utils import block_tables
 
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
-    table, device, group, state = _setup(10, 64)
-    rows = [new_block_table([i + 1]) for i in range(10)]
+    table, device, group, state = _setup(10, 128)
+    rows = [new_block_table(list(range(1, 109))) for _ in range(10)]
     step = functools.partial(_tracked_step, state, group, table, device, rows)
     step([], 10)
     step([0], 10)  # enter
@@ -463,7 +500,7 @@ def test_a_small_prefill_stage_between_decode_steps_keeps_the_tracking(
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
     monkeypatch.setattr(block_tables, "SMALL_STAGES_TO_LEAVE", 3)
     table, device, group, state = _setup(16, columns)
-    rows = [new_block_table([i + 1]) for i in range(12)]
+    rows = [new_block_table(list(range(1, 50))) for _ in range(12)]
     step = functools.partial(_tracked_step, state, group, table, device, rows)
     step([], 12)  # new rows, then enter
     step([0], 12)
@@ -736,7 +773,7 @@ def test_a_whole_stage_withdraws_a_plan_a_failed_publish_left(monkeypatch):
 
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
     table, device, group, state = _setup(8, 64)
-    rows = [new_block_table([i + 1]) for i in range(8)]
+    rows = [new_block_table(list(range(1, 50))) for _ in range(8)]
     step = functools.partial(_tracked_step, state, group, table, device, rows)
     step([], 8)  # new rows: busy, untracked
     step([0], 8)  # enter
@@ -779,7 +816,7 @@ def test_the_real_transport_drops_a_plan_a_failed_publish_left(monkeypatch):
     group._backend, group.transport = packed, "packed"
     state = block_table_state(table)
     state._count_writes(True)
-    rows = [new_block_table([i + 1]) for i in range(8)]
+    rows = [new_block_table(list(range(1, 50))) for _ in range(8)]
 
     def step(changed, publish=True):
         owner.begin()
@@ -806,3 +843,334 @@ def test_the_real_transport_drops_a_plan_a_failed_publish_left(monkeypatch):
     group.publish()
     owner.finish()
     np.testing.assert_array_equal(table.gpu.numpy(), table.np)
+
+
+def test_high_row_churn_at_short_context_plans_and_stays_tracked(monkeypatch):
+    """When active context is narrow (`width <= 0.25 * columns`), changing
+    65%-100% of rows still fits well inside the 50% transfer byte budget: the
+    table enters tracking, emits `RowPlan`, stays tracked past
+    `BUSY_STEPS_TO_LEAVE`, and cuts transferred bytes by >75%."""
+    from atom.utils import block_tables
+
+    columns, count = 256, 48
+    monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 16 * columns * 4)
+    monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
+    table, device, group, state = _setup(64, columns)
+    rows = [new_block_table(list(range(1, 33))) for _ in range(count)]
+
+    # Initial short-context batch (width 32/256 = 12.5% of prefix bytes) enters
+    # tracking immediately on a whole-prefix sync.
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is None and state.gpu_tracked is table.gpu
+    assert group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+    # Sustained 75%-100% row churn for > BUSY_STEPS_TO_LEAVE steps keeps planning.
+    group.sent = 0
+    steps = block_tables.BUSY_STEPS_TO_LEAVE + 4
+    for s in range(steps):
+        n_changed = count if s % 2 == 0 else int(count * 0.75)
+        for i in range(n_changed):
+            rows[i].append(2000 + s * count + i)
+        state.prepare(rows, pad_to=count).stage(count, group)
+        assert state.gpu_tracked is table.gpu
+        assert group.plan is not None
+        assert len(group.plan.rows) == n_changed
+        assert group.publish()
+        np.testing.assert_array_equal(device[:count], table.np[:count])
+    whole_total = steps * count * columns
+    assert group.sent < whole_total * 0.25
+
+
+def test_high_row_churn_at_full_width_falls_back_to_whole_prefix(monkeypatch):
+    """At full table width (`width == columns`), changing 75% of rows exceeds
+    the 50% byte budget and falls back to whole-prefix copy instead of paying
+    CPU `gather_rows` overhead."""
+    from atom.utils import block_tables
+
+    columns, count = 64, 32
+    monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 8 * columns * 4)
+    monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
+    table, device, group, state = _setup(48, columns)
+    rows = [new_block_table(list(range(1, columns))) for _ in range(count)]
+
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.publish()
+    # Enter tracking on a quiet step (1 row).
+    rows[0].append(999)
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert state.gpu_tracked is table.gpu and group.publish()
+
+    # 75% of rows at full width (64 cols): planned_bytes = 75% > 50% -> whole prefix.
+    for i in range(int(count * 0.75)):
+        rows[i][0] = 5000 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is None
+    assert group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+
+def test_savings_floor_falls_back_to_whole_prefix(monkeypatch):
+    """Even when `planned_bytes <= PLAN_MAX_CHANGED_FRACTION * whole_bytes`, a
+    plan that saves fewer than `MIN_PLAN_SAVED_BYTES` falls back to whole-prefix
+    copy because the saved H2D bytes do not amortize `RowPlan` overhead."""
+    from atom.utils import block_tables
+
+    # 128K-style row width (8192 int32 = 32 KiB/row); count=40 -> whole = 1.25 MiB.
+    columns, count = 8192, 40
+    monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 1 << 20)
+    monkeypatch.setattr(block_tables, "MIN_PLAN_SAVED_BYTES", 512 << 10)
+    monkeypatch.setattr(block_tables, "PLAN_BYTE_COST_FACTOR", 1.6)
+    monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.8)
+    table, device, group, state = _setup(count, columns)
+    rows = [new_block_table(list(range(1, columns + 1))) for _ in range(count)]
+
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.publish()
+    # Enter tracking on a quiet step (4 rows -> saves 1.125 MiB >= 512 KiB).
+    for i in range(4):
+        rows[i][0] = 100 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert state.gpu_tracked is table.gpu and group.publish()
+
+    # 20 of 40 full-width rows: 50% <= 80% budget, but net savings
+    # (1280 - 1.6 * 640 = 256 KiB) < 512 KiB -> falls back to whole prefix.
+    for i in range(20):
+        rows[i][0] = 200 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is None
+    assert group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+    # 15 of 40 full-width rows: 37.5% <= 80% budget and net savings
+    # (1280 - 1.6 * 480 = 512 KiB) >= 512 KiB -> emits RowPlan.
+    for i in range(15):
+        rows[i][0] = 300 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is not None and len(group.plan.rows) == 15
+    assert group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+
+def test_default_row_plan_thresholds_and_byte_budget(monkeypatch):
+    """Pin the real production defaults (1 MiB, 4 MiB legacy, 512 KiB, 0.5,
+    1.6, gfx950/gfx1250, 256x8192) and verify every constant's behavioral
+    boundary under unmodified defaults."""
+    assert _DEFAULT_WHOLE_PREFIX_BYTES == 1 << 20
+    assert _DEFAULT_LEGACY_WHOLE_PREFIX_BYTES == 4 << 20
+    assert _DEFAULT_MIN_PLAN_SAVED_BYTES == 512 << 10
+    assert _DEFAULT_PLAN_MAX_CHANGED_FRACTION == 0.5
+    assert _DEFAULT_PLAN_BYTE_COST_FACTOR == 1.6
+    assert _DEFAULT_BYTE_BUDGET_ARCHES == frozenset({"gfx950", "gfx1250"})
+    assert _DEFAULT_BYTE_BUDGET_MAX_ROWS == 256
+    assert _DEFAULT_BYTE_BUDGET_MAX_COLUMNS == 8192
+
+    _restore_production_defaults(monkeypatch)
+
+    # A 1 MiB fitted buffer (32 x 8192 int32) stays a plain BlockTableState.
+    small_buf = CpuGpuBuffer(
+        32, 8192, dtype=torch.int32, device="cpu", pin_memory=False
+    )
+    assert type(block_table_state(small_buf)).__name__ == "BlockTableState"
+
+    # 128K-context / 16-token-page rows (8192 int32 = 32 KiB/row).
+    columns, count = 8192, 40
+    table, device, group, state = _setup(count, columns)
+    assert type(state).__name__ == "TrackedBlockTableState"
+    assert state.plain_rows == 32  # 32 * 32 KiB == 1 MiB == WHOLE_PREFIX_BYTES
+    rows = [new_block_table(list(range(1, columns + 1))) for _ in range(count)]
+
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.publish()
+    # Quiet step (4 rows) enters tracking under the real defaults.
+    for i in range(4):
+        rows[i][0] = 100 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert state.gpu_tracked is table.gpu and group.publish()
+
+    # 16 of 40 full-width rows: 40% <= 50%, but net savings
+    # 1280 - 1.6 * 512 = 460.8 KiB < 512 KiB -> falls back to whole prefix.
+    for i in range(16):
+        rows[i][0] = 200 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is None
+    assert group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+    # 15 of 40 full-width rows: 37.5% <= 50% and net savings
+    # 1280 - 1.6 * 480 = 512 KiB >= 512 KiB -> emits RowPlan.
+    for i in range(15):
+        rows[i][0] = 300 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is not None and len(group.plan.rows) == 15
+    assert group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+    # Pin PLAN_MAX_CHANGED_FRACTION = 0.5 independently of MIN_PLAN_SAVED_BYTES:
+    # at 160 x 8192 (5 MiB), 88 full-width rows (55%) still has net savings
+    # 5120 - 1.6 * 2816 = 614.4 KiB >= 512 KiB, so only the 0.5 fraction cap
+    # rejects it, while 80 rows (50%) passes.
+    count_large = 160
+    t2, d2, g2, s2 = _setup(count_large, columns)
+    r2 = [new_block_table(list(range(1, columns + 1))) for _ in range(count_large)]
+    s2.prepare(r2, pad_to=count_large).stage(count_large, g2)
+    assert g2.publish()
+    for i in range(4):
+        r2[i][0] = 100 + i
+    s2.prepare(r2, pad_to=count_large).stage(count_large, g2)
+    assert s2.gpu_tracked is t2.gpu and g2.publish()
+
+    for i in range(88):
+        r2[i][0] = 200 + i
+    s2.prepare(r2, pad_to=count_large).stage(count_large, g2)
+    assert g2.plan is None and g2.publish()
+    np.testing.assert_array_equal(d2[:count_large], t2.np[:count_large])
+
+    for i in range(80):
+        r2[i][0] = 300 + i
+    s2.prepare(r2, pad_to=count_large).stage(count_large, g2)
+    assert g2.plan is not None and len(g2.plan.rows) == 80 and g2.publish()
+    np.testing.assert_array_equal(d2[:count_large], t2.np[:count_large])
+
+
+def _packed_row_kernel_compiled(monkeypatch, rows, columns):
+    """Whether `PackedCopy.create` precompiles `row_kernel` for a `(rows, columns)`
+    int32 block-table member under the current thresholds and arch."""
+    from aiter_stub import atom_under_stubs
+
+    with atom_under_stubs() as load:
+        packed_h2d = load("atom.utils.packed_h2d")
+    monkeypatch.setattr(packed_h2d, "torch", _CpuTorch())
+    table = CpuGpuBuffer(
+        rows, columns, dtype=torch.int32, device="cpu", pin_memory=False
+    )
+    other = CpuGpuBuffer(97, dtype=torch.int32, device="cpu", pin_memory=False)
+    owner = PublicationOwner("cpu")
+    members = [owner.bind(table, "block_tables"), owner.bind(other, "o")]
+    monkeypatch.setattr(
+        packed_h2d, "scatter_packed_rows", _ScatterEmulator(None).kernel(True)
+    )
+    packed, why = packed_h2d.PackedCopy.create(members, _PackedDevice())
+    assert packed is not None, why
+    return packed.row_kernel is not None
+
+
+@pytest.mark.parametrize(
+    ("arch", "small_shape", "large_shape", "count", "plain_rows"),
+    [
+        # max_rows > 256: 512 x 2048 = 4 MiB plain; 512 x 4096 = 8 MiB legacy
+        (None, (512, 2048), (512, 4096), 320, 256),
+        # columns > 8192: 32 x 32768 = 4 MiB plain; 64 x 32768 = 8 MiB legacy
+        (None, (32, 32768), (64, 32768), 40, 32),
+        # unsupported GPU arch (gfx942) on fitted shape: 128 x 8192 = 4 MiB plain
+        ("gfx942", (128, 8192), (256, 8192), 160, 128),
+    ],
+)
+def test_out_of_range_shape_and_arch_keep_legacy_route(
+    monkeypatch, arch, small_shape, large_shape, count, plain_rows
+):
+    """Outside the fitted `(gfx950/gfx1250, rows <= 256, columns <= 8192)`
+    domain, 1-4 MiB tables stay plain (and `PackedCopy.create` skips compiling
+    `row_kernel`), and larger tables use the legacy 4 MiB bound and
+    `changed_rows * 2 <= count` row-count gate rather than the byte budget."""
+    _restore_production_defaults(monkeypatch)
+    monkeypatch.setattr(_block_tables, "_GPU_ARCH", arch)
+
+    # 4 MiB buffer outside the fitted domain stays plain and does not compile row_kernel.
+    small_buf = CpuGpuBuffer(
+        *small_shape, dtype=torch.int32, device="cpu", pin_memory=False
+    )
+    assert type(block_table_state(small_buf)).__name__ == "BlockTableState"
+    assert not _packed_row_kernel_compiled(monkeypatch, *small_shape)
+
+    # 8 MiB buffer tracks with the 4 MiB legacy bound and row-count gate.
+    table, device, group, state = _setup(*large_shape)
+    assert type(state).__name__ == "TrackedBlockTableState"
+    assert state.plain_rows == plain_rows
+    assert state._budget is None
+    assert _packed_row_kernel_compiled(monkeypatch, *large_shape)
+
+    # Narrow rows (4 pages out of >= 4096 columns): byte budget would happily
+    # plan >50% changed rows, but the legacy row-count route rejects >50%.
+    rows = [new_block_table([1, 2, 3, 4]) for _ in range(count)]
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.publish()
+    rows[0].append(99)
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert state.gpu_tracked is table.gpu and group.publish()
+
+    # >50% narrow rows -> rejected by legacy row-count gate (goes up whole).
+    over_half = count // 2 + 4
+    for i in range(over_half):
+        rows[i][0] = 1000 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is None and group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+    # Exactly 50% narrow rows -> allowed by legacy row-count gate (`changed * 2 <= count`).
+    half = count // 2
+    for i in range(half):
+        rows[i][0] = 2000 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is not None and len(group.plan.rows) == half
+    assert group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+
+@pytest.mark.parametrize("arch", ["gfx950", "gfx1250"])
+def test_fitted_arches_enable_byte_budget_on_1_to_4_mib_tables(monkeypatch, arch):
+    """On MI355X (`gfx950`) and MI455X (`gfx1250`), a 2 MiB fitted table
+    (`64 x 8192`) tracks with the 1 MiB byte-budget bound and precompiles
+    `row_kernel`."""
+    _restore_production_defaults(monkeypatch)
+    monkeypatch.setattr(_block_tables, "_GPU_ARCH", arch)
+
+    buf = CpuGpuBuffer(64, 8192, dtype=torch.int32, device="cpu", pin_memory=False)
+    state = block_table_state(buf)
+    assert type(state).__name__ == "TrackedBlockTableState"
+    assert state._budget is not None
+    assert state.plain_rows == 32
+    assert _packed_row_kernel_compiled(monkeypatch, 64, 8192)
+
+
+def test_stage_past_zero_to_uses_full_row_width_for_budget(monkeypatch):
+    """Staging with `count > zero_to` includes unprepared rows whose bounds
+    are full width (`columns`), so the byte-budget check in `stage()` must use
+    full row width rather than `max_length` of the prepared prefix."""
+    from atom.utils import block_tables
+
+    columns = 64
+    monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 8 * columns * 4)
+    monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
+    table, device, group, state = _setup(40, columns)
+
+    # Untracked: 24 narrow rows (len 4, pad_to=24 -> zero_to=24) staged at
+    # count=32 (> zero_to). At full width 24/32 = 75% > 50% (busy -> stays
+    # untracked); using max_length=4 would falsely compute 4.7% and enter tracking.
+    rows = [new_block_table([1, 2, 3, 4]) for _ in range(24)]
+    state.prepare(rows, pad_to=24).stage(32, group)
+    assert state.zero_to == 24
+    assert state.gpu_tracked is None
+    assert group.publish()
+    np.testing.assert_array_equal(device[:32], table.np[:32])
+
+    # Enter tracking cleanly with 25 rows padded to 32 (zero_to=32).
+    rows.append(new_block_table([1, 2, 3, 4]))
+    state.prepare(rows, pad_to=32).stage(32, group)
+    assert group.publish()
+    rows[0].append(99)
+    state.prepare(rows, pad_to=32).stage(32, group)
+    assert state.gpu_tracked is table.gpu and group.publish()
+
+    # Tracked: prepare 24 narrow rows with pad_to=24 (n != old_n -> zero_to=24),
+    # modifying 20 rows, then stage count=32 (> zero_to). Full width makes
+    # 20/32 = 62.5% > 50% -> busy_steps increments and step goes up whole.
+    narrow = [new_block_table([1, 2, 3, 4]) for _ in range(24)]
+    for i in range(20):
+        narrow[i].append(500 + i)
+    state.prepare(narrow, pad_to=24).stage(32, group)
+    assert state.zero_to == 24
+    assert state.busy_steps == 1
+    assert group.plan is None
+    assert group.publish()
+    np.testing.assert_array_equal(device[:32], table.np[:32])
