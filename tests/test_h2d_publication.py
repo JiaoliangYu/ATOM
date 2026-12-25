@@ -410,3 +410,126 @@ def test_a_half_staged_step_that_is_sealed_leaves_the_owner_usable_a_failed_one_
     owner.fail()  # a real step half published
     with pytest.raises(PublicationError, match="cannot begin: owner is failed"):
         owner.begin()
+
+
+def test_set_counts_valid_and_atomic_on_unknown_member():
+    owner = PublicationOwner("cpu")
+    a, b, c = buffer(16), buffer(16), buffer(16)
+    group = owner.group(
+        "triple", (owner.bind(a, "a"), owner.bind(b, "b"), owner.bind(c, "c"))
+    )
+    owner.begin()
+    a.cpu.fill_(11)
+    b.cpu.fill_(22)
+    c.cpu.fill_(33)
+    group.set_counts({"a": 4, "c": 8})
+    assert group.counts == [4, None, 8]
+    with pytest.raises(KeyError, match=r"not members: \['missing'\]"):
+        group.set_counts({"b": 6, "missing": 1})
+    # Must remain atomic: 'b' was not updated before raising.
+    assert group.counts == [4, None, 8]
+    group.publish()
+    assert torch.all(a.gpu[:4] == 11) and torch.all(a.gpu[4:] == 0)
+    assert torch.all(b.gpu == 0)
+    assert torch.all(c.gpu[:8] == 33) and torch.all(c.gpu[8:] == 0)
+
+
+def test_packed_h2d_helpers_and_prefix_cache_fifo_eviction():
+    from types import SimpleNamespace
+
+    import numpy as np
+    from aiter_stub import atom_without_aiter
+
+    from atom.utils.h2d import RowPlan
+
+    with atom_without_aiter() as load:
+        packed_h2d = load("atom.utils.packed_h2d")
+
+        for n in range(257):
+            assert packed_h2d._pad16(n) == -(-n // 16) * 16
+
+        single = packed_h2d._single_active
+        assert single([]) == -1
+        assert single([None, 0, None]) == -1
+        assert single([None, 5, 0]) == 1
+        assert single([3, None, None]) == 0
+        assert single([3, 4, None]) == -1
+        assert single([0, 1, 2]) == -1
+
+        cap = packed_h2d._PREFIX_CACHE
+        assert cap == 64
+
+        class _NoopKernel:
+            def __getitem__(self, grid):
+                return lambda *args, **kwargs: None
+
+        # Plain `submit` prefix cache: holds `_PREFIX_CACHE` sizes, then FIFO-evicts.
+        pc = packed_h2d.PackedCopy()
+        arena = 4096
+        pc.members = (
+            SimpleNamespace(bytes_per_count=4, _copy=lambda c: None),
+            SimpleNamespace(bytes_per_count=4, _copy=lambda c: None),
+        )
+        pc.header_bytes = 32
+        pc.host = torch.zeros(arena, dtype=torch.uint8)
+        pc.device = torch.zeros(arena, dtype=torch.uint8)
+        pc.header = pc.host[:32].view(torch.int64).numpy()
+        pc.payload = memoryview(pc.host.numpy())
+        pc.sources = (
+            memoryview(np.zeros(arena, dtype=np.uint8)),
+            memoryview(np.zeros(arena, dtype=np.uint8)),
+        )
+        pc.destinations = torch.zeros(2, dtype=torch.int64)
+        pc.wide = torch.ones(2, dtype=torch.int32)
+        pc.prefixes = {}
+        pc.kernel = _NoopKernel()
+        pc.launch = pc.kernel
+
+        offsets = []
+        for k in range(1, cap + 1):
+            pc.submit([4 * k, 4])
+            offsets.append(32 + 16 * k + 16)
+        assert len(pc.prefixes) == cap
+        assert list(pc.prefixes.keys()) == offsets
+
+        pc.submit([4 * (cap + 1), 4])
+        assert len(pc.prefixes) == cap
+        assert offsets[0] not in pc.prefixes
+        assert offsets[1] in pc.prefixes
+
+        # Planned `_submit_planned` shares the same `_PREFIX_CACHE` cap.
+        step_bytes = packed_h2d._PLANNED_DMA_STEP
+        planned_arena = (cap + 2) * step_bytes
+        pc.capacity = planned_arena
+        pc.row_header_bytes = 64
+        pc.host = torch.zeros(planned_arena, dtype=torch.uint8)
+        pc.device = torch.zeros(planned_arena, dtype=torch.uint8)
+        pc.row_header = pc.host[:64].view(torch.int64).numpy()
+        pc.arena = pc.host.numpy()
+        pc.payload = memoryview(pc.arena)
+        pc.sources = (
+            memoryview(np.zeros(planned_arena, dtype=np.uint8)),
+            memoryview(np.zeros(planned_arena, dtype=np.uint8)),
+        )
+        pc.rows = (np.zeros((2, 16), dtype=np.uint8), None)
+        pc.pitches = torch.tensor([16, 0], dtype=torch.int64)
+        pc.plans = [None, None]
+        pc.planned_prefixes = {}
+        pc.row_kernel = _NoopKernel()
+        pc.row_launch = pc.row_kernel
+
+        planned_offsets = []
+        row_plan = RowPlan(np.array([0], dtype=np.int32), 16)
+        for k in range(1, cap + 1):
+            pc.plan_rows(0, row_plan)
+            # Choose member 1 byte count so rounded DMA size lands on k * step_bytes.
+            pc.submit([1, (k - 1) * (step_bytes // 4) + 1])
+            planned_offsets.append(k * step_bytes)
+        assert len(pc.planned_prefixes) == cap
+        assert list(pc.planned_prefixes.keys()) == planned_offsets
+
+        pc.plan_rows(0, row_plan)
+        pc.submit([1, cap * (step_bytes // 4) + 1])
+        assert len(pc.planned_prefixes) == cap
+        assert planned_offsets[0] not in pc.planned_prefixes
+        assert planned_offsets[1] in pc.planned_prefixes

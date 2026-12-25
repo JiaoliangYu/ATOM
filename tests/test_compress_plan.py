@@ -440,3 +440,219 @@ def test_an_all_zero_write_from_drops_nothing():
     )
     for ratio, _ in RATIOS_OVERLAP:
         assert a[ratio].num_compress == b[ratio].num_compress
+
+
+# â”€â”€ power-of-2 & ratio-1 fast paths (masks and key_rope positions) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+
+class _FakeKeyRopeBuf:
+    """Minimal 1D int64 CpuGpuBuffer stand-in for `key_rope` positions."""
+
+    def __init__(self, rows):
+        self.np = np.full(rows, 99, dtype=np.int64)
+        self._t = torch.from_numpy(self.np)
+
+    def copy_to_gpu(self, n=None):
+        return self._t if n is None else self._t[:n]
+
+
+def _reference_compress_plans(
+    extend_lens,
+    context_lens,
+    ratios_overlap,
+    *,
+    running_bs=None,
+    max_q_len=None,
+    extra_write=0,
+    write_from=None,
+    key_rope=True,
+    full_wcap=512,
+):
+    """Independent scalar-loop reference for `make_compress_plans`."""
+    extend = [int(x) for x in extend_lens]
+    ctx = [int(x) for x in context_lens]
+    out = {}
+    for ratio, is_overlap in ratios_overlap:
+        k_pool = ratio * (2 if is_overlap else 1)
+        k_write = k_pool + extra_write
+        c_rows, w_rows = [], []
+        ragged = 0
+        for b, (q, c) in enumerate(zip(extend, ctx)):
+            start = c - q
+            for j in range(q):
+                pos = start + j
+                wlen = max(k_pool - 1 - j, 0)
+                row = [ragged, b, pos, wlen]
+                if (pos + 1) % ratio == 0 and (
+                    write_from is None or pos >= int(write_from[b])
+                ):
+                    c_rows.append(row)
+                if pos + k_write >= c:
+                    w_rows.append(row)
+                ragged += 1
+        n_c, n_w = len(c_rows), len(w_rows)
+        if running_bs is not None:
+            c_slice = running_bs * ((max_q_len + ratio - 1) // ratio)
+            w_slice = running_bs * min(max_q_len, k_write)
+        else:
+            c_slice, w_slice = n_c, full_wcap
+        c_arr = np.full((c_slice, 4), -1, dtype=np.int32)
+        if n_c:
+            c_arr[:n_c] = np.asarray(c_rows, dtype=np.int32)
+        w_arr = np.full((w_slice, 4), -1, dtype=np.int32)
+        if n_w:
+            w_arr[:n_w] = np.asarray(w_rows, dtype=np.int32)
+        kr = ((c_arr[:, 2].astype(np.int64) // ratio) * ratio) if key_rope else None
+        out[ratio] = (c_arr, w_arr, n_c, n_w, kr)
+    return out
+
+
+def _assert_compress_plans_match_reference(
+    extend,
+    context,
+    ratios_overlap,
+    *,
+    running_bs=None,
+    max_q_len=None,
+    extra_write=0,
+    write_from=None,
+    with_key_rope=True,
+):
+    cap = 512
+    bufs = {}
+    for ratio, _ in ratios_overlap:
+        entry = {"compress": _FakeBuf(cap), "write": _FakeBuf(cap)}
+        if with_key_rope:
+            entry["key_rope"] = _FakeKeyRopeBuf(cap)
+        bufs[ratio] = entry
+    plans = make_compress_plans(
+        extend,
+        context,
+        ratios_overlap,
+        plan_buffers=bufs,
+        running_bs=running_bs,
+        max_q_len=max_q_len,
+        extra_write=extra_write,
+        write_from=write_from,
+    )
+    ref = _reference_compress_plans(
+        extend,
+        context,
+        ratios_overlap,
+        running_bs=running_bs,
+        max_q_len=max_q_len,
+        extra_write=extra_write,
+        write_from=write_from,
+        key_rope=with_key_rope,
+        full_wcap=cap,
+    )
+    for ratio, _ in ratios_overlap:
+        c_ref, w_ref, nc_ref, nw_ref, kr_ref = ref[ratio]
+        p = plans[ratio]
+        assert p.num_compress == nc_ref
+        assert p.num_write == nw_ref
+        assert np.array_equal(p.compress_plan_gpu.numpy(), c_ref)
+        assert np.array_equal(p.write_plan_gpu.numpy(), w_ref)
+        if with_key_rope:
+            assert p.key_rope_positions_gpu.dtype == torch.int64
+            assert np.array_equal(p.key_rope_positions_gpu.numpy(), kr_ref)
+        else:
+            assert p.key_rope_positions_gpu is None
+
+
+def test_pow2_and_non_pow2_ratios_match_reference_decode_cg():
+    """Power-of-2 bitmask and ratio-1 fast paths match scalar reference across
+    ratios 1/2/3/4/8/128, including -1 padding sentinels in key_rope."""
+    ratios = [
+        (1, False),
+        (2, False),
+        (3, False),
+        (4, True),
+        (8, False),
+        (128, False),
+    ]
+    rng = np.random.default_rng(7)
+    for running_bs, qlen in [(8, 1), (8, 4), (16, 6)]:
+        for bs in (0, 1, running_bs // 2, running_bs):
+            extend = np.full(bs, qlen, dtype=np.int32)
+            context = rng.integers(qlen, 4096, size=bs, dtype=np.int32)
+            _assert_compress_plans_match_reference(
+                extend,
+                context,
+                ratios,
+                running_bs=running_bs,
+                max_q_len=qlen,
+                extra_write=qlen - 1,
+                with_key_rope=True,
+            )
+
+
+def test_pow2_and_non_pow2_ratios_match_reference_eager_and_write_from():
+    ratios = [
+        (1, False),
+        (2, False),
+        (3, False),
+        (4, True),
+        (8, False),
+        (128, False),
+    ]
+    extend = np.array([1, 5, 13, 64, 7], dtype=np.int32)
+    context = np.array([10, 520, 260, 1024, 15], dtype=np.int32)
+    _assert_compress_plans_match_reference(
+        extend, context, ratios, extra_write=0, with_key_rope=True
+    )
+    _assert_compress_plans_match_reference(
+        extend, context, ratios, extra_write=0, with_key_rope=False
+    )
+    write_from = np.array([0, 518, 256, 1000, 0], dtype=np.int32)
+    _assert_compress_plans_match_reference(
+        extend,
+        context,
+        ratios,
+        extra_write=0,
+        write_from=write_from,
+        with_key_rope=True,
+    )
+
+
+@pytest.mark.parametrize("ratio", [1, 2, 3, 4, 8, 128])
+def test_prepare_key_rope_positions_handles_negative_sentinels(ratio):
+    positions = np.array(
+        [
+            -129,
+            -128,
+            -9,
+            -8,
+            -5,
+            -4,
+            -3,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            4,
+            7,
+            8,
+            127,
+            128,
+            129,
+            255,
+            256,
+        ],
+        dtype=np.int32,
+    )
+    compress_buf = _FakeBuf(len(positions))
+    compress_buf.np[:, POSITION_COL] = positions
+    kr_buf = _FakeKeyRopeBuf(len(positions))
+    got = _cp._prepare_key_rope_positions(
+        {ratio: {"key_rope": kr_buf}},
+        ratio,
+        compress_buf,
+        len(positions),
+        lambda buf, count: buf.copy_to_gpu(count),
+    )
+    expected = (positions.astype(np.int64) // ratio) * ratio
+    assert got.dtype == torch.int64
+    assert np.array_equal(got.numpy(), expected)

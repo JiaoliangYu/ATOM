@@ -10,8 +10,10 @@ import torch
 
 from atom.distributed.dcp_layout import dcp_local_index, dcp_owner_rank
 from atom.model_ops.indexer.workspace import (
+    ROW_ALIGN,
     ConcatKeyWorkspace,
     aligned_spans,
+    band_offsets,
     concat_passes,
     dcp_gather_index,
 )
@@ -93,3 +95,95 @@ def test_passes_refuse_a_request_past_the_key_workspace():
         concat_passes(
             cu, np.array([0, 10, 410]), ends, np.zeros(2, np.int32), 300, 4096
         )
+
+
+def _reference_band_offsets(visible, capacity, out):
+    spans = (visible.astype(np.int64) + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
+    if spans.size and int(spans.max()) > capacity:
+        raise ValueError(
+            f"a {int(spans.max())}-element row exceeds the {capacity}-element "
+            "packed logits buffer"
+        )
+    ends = np.cumsum(spans)
+    bands, first, base = [], 0, 0
+    while first < len(spans):
+        end = int(np.searchsorted(ends, base + capacity, side="right"))
+        out[first:end] = ends[first:end] - spans[first:end] - base
+        bands.append((first, end))
+        base, first = int(ends[end - 1]), end
+    return tuple(bands)
+
+
+def _assert_band_offsets_match_reference(visible, capacity, *, out_pad=0):
+    n = len(visible)
+    sentinel = -777
+    out_fast = np.full(n + out_pad, sentinel, dtype=np.int32)
+    out_ref = np.full(n + out_pad, sentinel, dtype=np.int32)
+    bands_fast = band_offsets(visible, capacity, out_fast)
+    bands_ref = _reference_band_offsets(visible, capacity, out_ref)
+    assert bands_fast == bands_ref
+    assert np.array_equal(out_fast, out_ref)
+    if out_pad:
+        assert np.all(out_fast[n:] == sentinel)
+
+
+def test_aligned_spans_exact_boundaries():
+    vals = [0, 1, 2, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097, 131071, 131072]
+    for v in vals:
+        assert aligned_spans(v) == (v + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
+    for dtype in (np.int32, np.int64):
+        arr = np.asarray(vals, dtype=dtype)
+        expected = (arr + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
+        assert np.array_equal(aligned_spans(arr), expected)
+
+
+def test_band_offsets_fast_path_boundaries_and_zeros():
+    _assert_band_offsets_match_reference(np.empty(0, dtype=np.int32), 1024)
+    _assert_band_offsets_match_reference(np.empty(0, dtype=np.int32), 0)
+    _assert_band_offsets_match_reference(np.array([0], dtype=np.int32), 0)
+    _assert_band_offsets_match_reference(np.array([1], dtype=np.int32), 64)
+    _assert_band_offsets_match_reference(np.array([64], dtype=np.int32), 64)
+    _assert_band_offsets_match_reference(
+        np.array([64], dtype=np.int32), 128, out_pad=16
+    )
+    # Exact 1-band vs 2-band capacity boundary.
+    vis = np.array([1, 64, 33, 60], dtype=np.int32)
+    out = np.empty(4, dtype=np.int32)
+    assert band_offsets(vis, 256, out) == ((0, 4),)
+    for cap in (256, 255, 192):
+        _assert_band_offsets_match_reference(vis, cap, out_pad=8)
+    vis_over = np.array([64, 64, 64, 64, 1], dtype=np.int32)
+    for cap in (256, 320):
+        _assert_band_offsets_match_reference(vis_over, cap, out_pad=4)
+    # Zero and interleaved padding rows across 1-band and multi-band capacities.
+    _assert_band_offsets_match_reference(np.zeros(16, dtype=np.int32), 0)
+    _assert_band_offsets_match_reference(np.zeros(16, dtype=np.int32), 64)
+    vis_pad = np.array([0, 64, 0, 0, 128, 0, 65, 0, 0], dtype=np.int32)
+    for cap in (128, 192, 256, 320, 1024):
+        _assert_band_offsets_match_reference(vis_pad, cap, out_pad=5)
+
+
+def test_band_offsets_random_shapes_and_capacities():
+    rng = np.random.default_rng(42)
+    for _ in range(80):
+        n = int(rng.integers(1, 300))
+        vis = rng.integers(0, 2048, size=n, dtype=np.int32)
+        vis[rng.random(n) < 0.2] = 0
+        spans = (vis.astype(np.int64) + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
+        max_span, total = int(spans.max()), int(spans.sum())
+        for cap in (
+            total,
+            max(total + ROW_ALIGN, max_span),
+            max(total - 1, max_span),
+            max(max_span, total // 3),
+            max_span,
+        ):
+            _assert_band_offsets_match_reference(vis, cap, out_pad=7)
+
+
+def test_band_offsets_refuses_row_exceeding_capacity():
+    out = np.empty(4, dtype=np.int32)
+    with pytest.raises(ValueError, match="128-element row exceeds the 64"):
+        band_offsets(np.array([65], dtype=np.int32), 64, out)
+    with pytest.raises(ValueError, match="192-element row exceeds the 128"):
+        band_offsets(np.array([10, 130, 5], dtype=np.int32), 128, out)
