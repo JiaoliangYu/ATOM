@@ -677,10 +677,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MEGA_STAGE1_FUSED": lambda: (os.getenv("ATOM_MEGA_STAGE1_FUSED", "1") == "1"),
     # 1: under ATOM_MORI_V2, MegaMoE runs a target layer's separate MXFP8 shared
     # expert (DeepSeek-V4.1) inside its own call. Needs TP 1,
-    # ATOM_MEGA_STAGE2_FUSED=1 and an aiter with ROCm/aiter#7345; the shared
-    # expert stays apart, with a warning, where a layer cannot.
+    # ATOM_MEGA_STAGE1_FUSED=1, ATOM_MEGA_STAGE2_FUSED=1, MEGA_DISPATCH_WIRE=fp4,
+    # and an aiter with ROCm/aiter#7345; the shared expert stays apart, with a
+    # warning, where a layer cannot.
     "ATOM_MEGA_LOCAL_SHARED_EXPERT": lambda: (
         os.getenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "0") == "1"
+    ),
+    # 1: alongside ATOM_MEGA_LOCAL_SHARED_EXPERT=1, also allow speculative
+    # draft MoE layers (e.g. DSpark) to run their MXFP8 shared expert inside
+    # MegaMoE under the same TP 1, fused dispatch/combine, and fp4 wire checks.
+    # Default 0 so draft layers staying on staged paths keep main's behavior.
+    "ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT": lambda: _strict_flag_env(
+        "ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", False
     ),
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
     # experts: auto (the checkpoint's declared expert activation quant: a4w4

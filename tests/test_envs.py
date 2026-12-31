@@ -522,3 +522,17 @@ def test_otel_version_environment(monkeypatch):
     assert _get_envs().ATOM_TRACE_VERSION == "unknown"
     monkeypatch.setenv("ATOM_TRACE_VERSION", "build-test")
     assert _get_envs().ATOM_TRACE_VERSION == "build-test"
+
+
+def test_mega_local_shared_expert_draft_env(monkeypatch):
+    monkeypatch.delenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", raising=False)
+    assert _get_envs().ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT is False
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "")
+    assert _get_envs().ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT is False
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "0")
+    assert _get_envs().ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT is False
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "1")
+    assert _get_envs().ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT is True
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "yes")
+    with pytest.raises(ValueError, match="ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT"):
+        _ = _get_envs().ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT

@@ -4666,6 +4666,26 @@ class Config:
         # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
         # switch is on.
         factors.append(("m3_tp_small_moe", envs.ATOM_M3_TP_SMALL_MOE))
+        # gfx1250 MegaMoE running the shared expert removes the separate
+        # shared-expert call and its add from the traced graph whenever the
+        # full env eligibility condition holds (target, and optionally draft).
+        mega_local_shared_target = (
+            envs.ATOM_MEGA_LOCAL_SHARED_EXPERT
+            and envs.ATOM_MORI_V2
+            and envs.ATOM_MEGA_STAGE1_FUSED
+            and envs.ATOM_MEGA_STAGE2_FUSED
+            and os.environ.get("MEGA_DISPATCH_WIRE", "bf16") == "fp4"
+        )
+        mega_local_shared_draft = (
+            mega_local_shared_target and envs.ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT
+        )
+        factors.append(
+            (
+                "mega_local_shared_expert",
+                mega_local_shared_target,
+                mega_local_shared_draft,
+            )
+        )
         # Keep mixed attention dispatch/metadata artifacts separate from runs
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)

@@ -72,6 +72,42 @@ def test_the_m3_tp_small_moe_switch_keys_the_compile_cache(monkeypatch):
     assert _hash(moe_backend="mega") != on
 
 
+def test_the_mega_local_shared_expert_switch_keys_the_compile_cache(monkeypatch):
+    # Running the shared expert inside MegaMoE removes the separate shared FFN
+    # and its add from the traced graph, so toggling any env condition that
+    # governs target or draft attachment must not reuse a cached artifact.
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "1")
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "0")
+    monkeypatch.setenv("ATOM_MORI_V2", "1")
+    monkeypatch.setenv("ATOM_MEGA_STAGE1_FUSED", "1")
+    monkeypatch.setenv("ATOM_MEGA_STAGE2_FUSED", "1")
+    monkeypatch.setenv("MEGA_DISPATCH_WIRE", "fp4")
+    target_on = _hash()
+
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "1")
+    draft_on = _hash()
+    assert draft_on != target_on
+
+    # Disabling any prerequisite drops both target and draft back to the
+    # separate shared-expert graph hash.
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "0")
+    for name, off_val in (
+        ("ATOM_MEGA_LOCAL_SHARED_EXPERT", "0"),
+        ("ATOM_MORI_V2", "0"),
+        ("ATOM_MEGA_STAGE1_FUSED", "0"),
+        ("ATOM_MEGA_STAGE2_FUSED", "0"),
+        ("MEGA_DISPATCH_WIRE", "bf16"),
+        ("MEGA_DISPATCH_WIRE", "fp8"),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setenv(name, off_val)
+            off = _hash()
+            assert off != target_on, name
+            assert off != draft_on, name
+            mp.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "1")
+            assert _hash() == off, f"{name} draft should stay off"
+
+
 def test_the_moe_backend_keys_the_compile_cache(monkeypatch):
     # TP MegaMoE traces another MoE op and other norms' all-reduces, with the
     # small-M dispatch off too.

@@ -78,6 +78,7 @@ _ENV_VARS = (
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD",
     # MegaMoE running it takes it off that stream.
     "ATOM_MEGA_LOCAL_SHARED_EXPERT",
+    "ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT",
     # What attention makes of its weights after loading.
     "ATOM_FORCE_ATTN_TRITON",
     "ATOM_USE_UNIFIED_ATTN",

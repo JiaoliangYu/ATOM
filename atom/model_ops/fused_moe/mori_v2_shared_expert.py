@@ -75,6 +75,7 @@ def _refusal(experts, shared_expert) -> str | None:
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     from atom.distributed.ulysses_sp import sp_is_enabled
+    from atom.model_ops.fused_moe import mori_v2_prepare_finalize
     from atom.model_ops.fused_moe.flydsl_mega_experts import (
         _shared_expert_layout_mismatch,
     )
@@ -85,8 +86,16 @@ def _refusal(experts, shared_expert) -> str | None:
         return "it needs gfx1250"
     if not (envs.ATOM_MORI_V2 and experts.moe_config.use_mori_kernels):
         return "the layer does not run on MegaMoE (ATOM_MORI_V2=1 with EP)"
+    if not envs.ATOM_MEGA_STAGE1_FUSED:
+        return "MegaMoE's fused dispatch is off (ATOM_MEGA_STAGE1_FUSED=0)"
     if not envs.ATOM_MEGA_STAGE2_FUSED:
         return "MegaMoE's fused combine is off (ATOM_MEGA_STAGE2_FUSED=0)"
+    wire = mori_v2_prepare_finalize.MEGA_DISPATCH_WIRE
+    if wire != "fp4":
+        return (
+            f"MegaMoE's dispatch wire is {wire!r}, not 'fp4' "
+            "(MEGA_DISPATCH_WIRE=fp4)"
+        )
     if not isinstance(method, Mxfp4MoEMethod) or isinstance(method, MegaMxfp4MoEMethod):
         return "the routed experts are not MXFP4"
     if method.use_triton or method.use_triton_ep:
@@ -122,12 +131,13 @@ def attach_mori_shared_expert(
     """Have ``experts``' MegaMoE call compute ``shared_expert``; returns whether
     it does. Decided once, at construction, from what every EP rank shares.
 
-    Only with ``ATOM_MEGA_LOCAL_SHARED_EXPERT=1`` and for a target layer at TP 1.
-    Anything else that keeps the shared expert apart is logged, once a reason."""
+    Only with ``ATOM_MEGA_LOCAL_SHARED_EXPERT=1`` at TP 1; draft layers also
+    require ``ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT=1``. Anything else that keeps
+    the shared expert apart is logged, once a reason."""
     if (
         not envs.ATOM_MEGA_LOCAL_SHARED_EXPERT
         or shared_expert is None
-        or is_draft_layer
+        or (is_draft_layer and not envs.ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT)
     ):
         return False
     reason = "it needs TP 1" if tp_size != 1 else _refusal(experts, shared_expert)

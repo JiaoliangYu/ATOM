@@ -110,8 +110,11 @@ def env(modules, monkeypatch):
     monkeypatch.delenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", raising=False)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "1")
+    monkeypatch.delenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", raising=False)
     monkeypatch.setenv("ATOM_MORI_V2", "1")
+    monkeypatch.setenv("ATOM_MEGA_STAGE1_FUSED", "1")
     monkeypatch.setenv("ATOM_MEGA_STAGE2_FUSED", "1")
+    monkeypatch.setattr(modules.mv2, "MEGA_DISPATCH_WIRE", "fp4")
     caches = (
         modules.shared._aiter_runs_shared_experts,
         modules.shared._log_once,
@@ -231,9 +234,21 @@ _REFUSED = {
         {"layer": {"moe_config": SimpleNamespace(use_mori_kernels=False)}},
         "ATOM_MORI_V2",
     ),
+    "staged dispatch": (
+        {"environ": {"ATOM_MEGA_STAGE1_FUSED": "0"}},
+        "ATOM_MEGA_STAGE1_FUSED",
+    ),
     "staged combine": (
         {"environ": {"ATOM_MEGA_STAGE2_FUSED": "0"}},
         "ATOM_MEGA_STAGE2_FUSED",
+    ),
+    "fp8 wire": (
+        {"wire": "fp8"},
+        "MEGA_DISPATCH_WIRE",
+    ),
+    "bf16 wire": (
+        {"wire": "bf16"},
+        "MEGA_DISPATCH_WIRE",
     ),
     "triton": ({"method": {"use_triton": True}}, "Triton"),
     "triton ep": ({"method": {"use_triton_ep": True}}, "Triton"),
@@ -256,6 +271,8 @@ def test_refused_layers_keep_their_shared_expert_and_warn_once(
 ):
     for name, value in case.get("environ", {}).items():
         monkeypatch.setenv(name, value)
+    if "wire" in case:
+        monkeypatch.setattr(modules.mv2, "MEGA_DISPATCH_WIRE", case["wire"])
     env.gfx, env.sp = case.get("gfx", env.gfx), case.get("sp", False)
     env.aiter_mega.MegaMoEGfx1250 = case.get("mega", _Mega)
     with caplog.at_level(logging.WARNING, logger="atom"):
@@ -284,6 +301,51 @@ def test_draft_layers_and_layers_without_a_shared_expert_are_silent(
         )
         assert not _attach(modules, _layer(modules), None)
     assert not caplog.records
+
+
+def test_draft_layer_attaches_only_when_draft_env_flag_is_enabled(
+    modules, env, monkeypatch, caplog
+):
+    """``ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT=1`` opts draft layers into inline
+    shared experts subject to the same master flag, TP 1 / refusal checks,
+    EP rank agreement, and strict 0/1 env parsing."""
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "1")
+    layer, expert = _layer(modules), _expert(modules)
+    assert _attach(modules, layer, expert, is_draft_layer=True)
+    assert layer._shared_in_expert is expert
+    assert "_shared_in_expert" not in layer._modules
+
+    # Launch settings include the draft flag so EP ranks must agree on it.
+    draft_on_settings = modules.mv2._launch_settings("interleave")
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "0")
+    assert modules.mv2._launch_settings("interleave") != draft_on_settings
+
+    # Master switch off still disables draft attachment silently.
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "1")
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "0")
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not _attach(
+            modules, _layer(modules), _expert(modules), is_draft_layer=True
+        )
+    assert not caplog.records
+
+    # Refusal path still applies to draft layers when opted in.
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "1")
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not _attach(
+            modules,
+            _layer(modules),
+            _expert(modules),
+            is_draft_layer=True,
+            tp_size=2,
+        )
+    assert len(caplog.records) == 1
+    assert "TP 1" in caplog.records[0].getMessage()
+
+    # Non-boolean value fails loud.
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT", "yes")
+    with pytest.raises(ValueError, match="ATOM_MEGA_LOCAL_SHARED_EXPERT_DRAFT"):
+        _attach(modules, _layer(modules), _expert(modules), is_draft_layer=True)
 
 
 def test_a_call_quantizes_x_or_reads_the_callers_pair(modules, env):
