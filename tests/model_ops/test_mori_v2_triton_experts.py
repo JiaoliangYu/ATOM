@@ -150,6 +150,7 @@ def fresh_state(monkeypatch):
     monkeypatch.setattr(mv2, "_import_mega", lambda: Mega)
     monkeypatch.setattr(mv2, "_gather_from_ep_group", gather)
     monkeypatch.setattr(mv2, "_MEGA_TRANSPORTS", {})
+    monkeypatch.setattr(mv2, "_MEGA_TRANSPORT_LAYERS", {})
     monkeypatch.setattr(mv2, "_OWN_COMMUNICATORS", [])
     monkeypatch.setattr(mv2, "_BORROWED_COMMUNICATOR", None)
     monkeypatch.setattr(mv2, "_SETTINGS_AGREED", False)
@@ -465,3 +466,303 @@ def test_decode_m_tile_returns_none_for_non_positive_rows(rows_per_rank):
     kernel = _kernel_with_tile([])
 
     assert kernel.decode_m_tile(rows_per_rank, dp_size=4) is None
+
+
+def _install_read_megakernel(monkeypatch, enabled: bool) -> None:
+    import types
+
+    for pkg in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.kernels",
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250",
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.config",
+    ):
+        mod = sys.modules.get(pkg)
+        if mod is None:
+            mod = types.ModuleType(pkg)
+            monkeypatch.setitem(sys.modules, pkg, mod)
+            parent_name, _, child = pkg.rpartition(".")
+            if parent_name:
+                monkeypatch.setattr(sys.modules[parent_name], child, mod, raising=False)
+    monkeypatch.setattr(
+        sys.modules["aiter.ops.flydsl.kernels.mega_moe_gfx1250.config"],
+        "read_megakernel",
+        lambda: enabled,
+        raising=False,
+    )
+
+
+def test_warmup_mega_transports_guards(monkeypatch):
+    """No-op when there are no transports, no sizes, or megakernel is off."""
+    calls = []
+
+    class _Mega:
+        geometry = Geometry(0, 4, 256, 128, 32, 4, 64)
+
+        def warmup_compact_plan(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    mega = _Mega()
+    model = torch.nn.Module()
+
+    # Empty transports
+    monkeypatch.setattr(mv2, "_MEGA_TRANSPORTS", {})
+    _install_read_megakernel(monkeypatch, True)
+    mv2.warmup_mega_transports(model, [1, 4])
+    assert calls == []
+
+    # Empty capture sizes
+    monkeypatch.setattr(mv2, "_MEGA_TRANSPORTS", {"k": mega})
+    mv2.warmup_mega_transports(model, [])
+    assert calls == []
+
+    # read_megakernel() is False
+    _install_read_megakernel(monkeypatch, False)
+    mv2.warmup_mega_transports(model, [1, 4])
+    assert calls == []
+
+
+def _fake_layer_with_weights(cls=torch.nn.Module):
+    layer = cls()
+    layer.w13_weight = torch.empty(1, dtype=torch.uint8)
+    layer.w2_weight = torch.empty(1, dtype=torch.uint8)
+    layer.w13_weight_scale = torch.empty(1, dtype=torch.uint8)
+    layer.w2_weight_scale = torch.empty(1, dtype=torch.uint8)
+    return layer
+
+
+def test_bind_mega_transport_tracks_representative_layer_and_close_clears(
+    fresh_state, monkeypatch
+):
+    """``bind_mega_transport`` records the first layer per transport key inside
+    ``_MEGA_TRANSPORT_LAYERS`` without mutating the ``MegaMoEGfx1250`` instance,
+    tracks multi-geometry transports (e.g. target + draft) separately, and
+    ``close_mega_transports`` clears it."""
+    monkeypatch.setattr(mv2, "MORI_AVAILABLE", True)
+    monkeypatch.setattr(mv2, "_check_mega_weights", lambda layer, qm: None)
+
+    qm = SimpleNamespace(
+        intermediate_size=32,
+        is_guinterleave=True,
+        quant_type="per_1x32",
+        hidden_pad=0,
+        intermediate_pad=0,
+    )
+
+    def _pf(num_experts):
+        return mv2.MoriV2PrepareAndFinalize(
+            max_tokens_per_rank=MAX_TOKENS,
+            num_dispatchers=1,
+            mega_geometry={
+                "ep_rank": 0,
+                "ep_size": WORLD,
+                "ep_src_global_rank": 0,
+                "hidden_dim": 64,
+                "max_num_inp_token_per_rank": MAX_TOKENS,
+                "num_experts": num_experts,
+                "num_experts_per_token": TOPK,
+            },
+            all2all_manager=fresh_state.manager,
+        )
+
+    target_l0 = _fake_layer_with_weights()
+    target_l0.activation = "silu"
+    target_l1 = _fake_layer_with_weights()
+    target_l1.activation = "silu"
+    draft_l0 = _fake_layer_with_weights()
+    draft_l0.activation = "silu"
+
+    pf_t0, pf_t1, pf_d0 = _pf(448), _pf(448), _pf(128)
+    pf_t0.bind_mega_transport(target_l0, qm)
+    pf_t1.bind_mega_transport(target_l1, qm)
+    pf_d0.bind_mega_transport(draft_l0, qm)
+
+    assert pf_t0.mega is pf_t1.mega
+    assert pf_d0.mega is not pf_t0.mega
+    assert not hasattr(pf_t0.mega, "_atom_sample_layer")
+    assert not hasattr(pf_d0.mega, "_atom_sample_layer")
+
+    t_key = (pf_t0.mega.recipe, pf_t0.mega.geometry)
+    d_key = (pf_d0.mega.recipe, pf_d0.mega.geometry)
+    assert mv2._MEGA_TRANSPORT_LAYERS[t_key] is target_l0
+    assert mv2._MEGA_TRANSPORT_LAYERS[d_key] is draft_l0
+
+    mv2.close_mega_transports()
+    assert not mv2._MEGA_TRANSPORTS
+    assert not mv2._MEGA_TRANSPORT_LAYERS
+
+
+def test_warmup_mega_transports_warms_bound_multi_geometry_and_model_fallback(
+    monkeypatch,
+):
+    """Bound layers in ``_MEGA_TRANSPORT_LAYERS`` supply per-transport weights
+    (covering drafter transports absent from ``model.modules()``); transports
+    without a recorded layer fall back to the first matching ``FusedMoE`` in
+    ``model``, or ``None`` if unmatched."""
+    import types
+
+    class _FakeFusedMoE(torch.nn.Module):
+        pass
+
+    fake_moe = types.ModuleType("atom.model_ops.moe")
+    fake_moe.FusedMoE = _FakeFusedMoE
+    monkeypatch.setitem(sys.modules, "atom.model_ops.moe", fake_moe)
+    _install_read_megakernel(monkeypatch, True)
+
+    calls_bound, calls_fallback, calls_unmatched = [], [], []
+
+    class _Mega:
+        def __init__(self, ep_size, max_tok, experts, log):
+            self.geometry = Geometry(0, ep_size, 256, 128, experts, 4, max_tok)
+            self._log = log
+
+        def warmup_compact_plan(self, recv_token_bound, token_count, *, weights=None):
+            self._log.append((recv_token_bound, token_count, weights))
+
+    mega_draft = _Mega(ep_size=4, max_tok=16, experts=128, log=calls_bound)
+    mega_target = _Mega(ep_size=4, max_tok=16, experts=448, log=calls_fallback)
+    mega_orphan = _Mega(ep_size=2, max_tok=8, experts=64, log=calls_unmatched)
+
+    # Draft layer is bound in _MEGA_TRANSPORT_LAYERS but absent from model.modules().
+    draft_layer = _fake_layer_with_weights()
+
+    # Target layer is NOT in _MEGA_TRANSPORT_LAYERS, exercising the model fallback.
+    kernel = object.__new__(mv2.MoriV2ModularKernel)
+    kernel.prepare_finalize = SimpleNamespace(mega=mega_target)
+    target_layer = _fake_layer_with_weights(_FakeFusedMoE)
+    target_layer.quant_method = SimpleNamespace(fused_experts=kernel)
+
+    other = _FakeFusedMoE()
+    other.quant_method = SimpleNamespace(fused_experts=None)
+    model = torch.nn.Sequential(other, target_layer)
+
+    monkeypatch.setattr(
+        mv2,
+        "_MEGA_TRANSPORTS",
+        {"draft": mega_draft, "target": mega_target, "orphan": mega_orphan},
+    )
+    monkeypatch.setattr(mv2, "_MEGA_TRANSPORT_LAYERS", {"draft": draft_layer})
+
+    mv2.warmup_mega_transports(model, [32, 0, -2, 8, 8, 4, 16])
+
+    for calls, expected_layer in (
+        (calls_bound, draft_layer),
+        (calls_fallback, target_layer),
+    ):
+        assert [(b, t) for b, t, _ in calls] == [(16, 4), (32, 8), (None, 16)]
+        for _, _, weights in calls:
+            assert weights is not None
+            assert weights[0] is expected_layer.w13_weight
+            assert weights[1] is expected_layer.w2_weight
+            assert weights[2] is expected_layer.w13_weight_scale
+            assert weights[3] is expected_layer.w2_weight_scale
+
+    assert [(b, t) for b, t, _ in calls_unmatched] == [(8, 4), (None, 8)]
+    assert all(w is None for _, _, w in calls_unmatched)
+
+
+@pytest.mark.parametrize(
+    ("mori_v2", "num_spec", "q_buckets", "capture_sizes", "expected_tokens"),
+    [
+        (True, 0, [1, 2], [2, 8], [2, 4, 6, 8, 10, 16]),
+        (True, 5, [6], [112], [112, 560, 672]),
+        (False, 5, [6], [112], None),
+    ],
+)
+def test_capture_cudagraph_warms_mega_transports(
+    monkeypatch, mori_v2, num_spec, q_buckets, capture_sizes, expected_tokens
+):
+    """``ModelRunner.capture_cudagraph`` calls ``warmup_mega_transports`` with
+    the filtered decode token counts (including q-buckets, 1-token / draft-block
+    multipliers under speculation, and TBO ubatches) when ``ATOM_MORI_V2=1``,
+    and skips it when ``ATOM_MORI_V2=0``."""
+    from contextlib import nullcontext
+
+    from aiter_stub import atom_under_stubs
+
+    class _Stop(Exception):
+        pass
+
+    with atom_under_stubs() as load:
+        mr = load("atom.model_engine.model_runner")
+        dcp_ops = load("atom.model_ops.dcp_ops")
+        indexer_cp = load("atom.distributed.indexer_cp")
+        ubatch_mod = load("atom.utils.tbo.ubatch_splitting")
+        mv2_mod = load("atom.model_ops.fused_moe.mori_v2_prepare_finalize")
+
+        monkeypatch.setenv("ATOM_MORI_V2", "1" if mori_v2 else "0")
+        monkeypatch.setattr(dcp_ops, "reset_dcp_mailbox_launches", lambda: None)
+        monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *a: None)
+        monkeypatch.setattr(
+            mr, "torch_reserved_cap", SimpleNamespace(lift=lambda: None)
+        )
+        monkeypatch.setattr(mr, "sp_is_enabled", lambda: False)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 0)
+
+        seen = []
+        monkeypatch.setattr(
+            mv2_mod,
+            "warmup_mega_transports",
+            lambda model, token_counts: seen.append((model, token_counts)),
+        )
+
+        model = torch.nn.Module()
+        spec_cfg = (
+            SimpleNamespace(num_speculative_tokens=num_spec) if num_spec else None
+        )
+        cfg = SimpleNamespace(
+            speculative_config=spec_cfg,
+            capture_sizes=list(capture_sizes),
+            max_num_seqs=256,
+            max_num_batched_tokens=1024,
+            enable_tbo_decode=False,
+            torch_compile_level=0,
+            enforce_eager=False,
+            compilation_config=SimpleNamespace(level=0),
+        )
+
+        def _ubatches(bs, q):
+            if bs == 8 and q == 2:
+                return (
+                    ubatch_mod.UBatchSlice(slice(0, 4), slice(0, 6)),
+                    ubatch_mod.UBatchSlice(slice(4, 8), slice(6, 16)),
+                )
+            return None
+
+        runner_extra = (
+            {"drafter": SimpleNamespace(uses_confidence_schedule=False)}
+            if num_spec
+            else {}
+        )
+        runner = SimpleNamespace(
+            _recapture=SimpleNamespace(configure_custom_all_reduce=lambda: None),
+            config=cfg,
+            device="cpu",
+            rank=0,
+            model=model,
+            capture_vote=lambda: None,
+            warmup_kv_cache=lambda: None,
+            _tr_hybrid_active=lambda: False,
+            _dspark_capture_q_buckets=lambda full_q: list(q_buckets),
+            _bucket_ubatches=_ubatches,
+            forward_vars={
+                "input_ids": SimpleNamespace(gpu=None),
+                "positions": SimpleNamespace(gpu=None),
+                "outputs": None,
+            },
+            capture_profiler=nullcontext(),
+            prepare_capture_blank_targets=lambda: (_ for _ in ()).throw(_Stop()),
+            **runner_extra,
+        )
+        with pytest.raises(_Stop):
+            mr.ModelRunner.capture_cudagraph(runner, profile=False)
+
+    if expected_tokens is not None:
+        assert len(seen) == 1
+        assert seen[0][0] is model
+        assert sorted(seen[0][1]) == expected_tokens
+    else:
+        assert seen == []

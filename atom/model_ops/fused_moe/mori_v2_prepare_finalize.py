@@ -122,6 +122,10 @@ def _init_cco_comm(
 # key; a layer whose betas differ from the shared instance's is refused
 # (_check_same_situ).
 _MEGA_TRANSPORTS: dict = {}
+# Representative FusedMoE layer per transport key, so warmup_mega_transports()
+# warms every transport (including drafter transports outside ModelRunner.model)
+# with its own layer weights without attaching state onto MegaMoEGfx1250.
+_MEGA_TRANSPORT_LAYERS: dict = {}
 
 # $ATOM_MEGA_COMBINE_WIRE, the return trip's counterpart to $MEGA_DISPATCH_WIRE
 # below, spelled the same bf16|fp8|fp4 way. Unlike the dispatch wire it is a
@@ -218,6 +222,65 @@ def _mega_communicator(
     return comm
 
 
+def _layer_weight_tuple(
+    layer: torch.nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale,
+        layer.w2_weight_scale,
+    )
+
+
+def warmup_mega_transports(model: torch.nn.Module, token_counts: list[int]) -> None:
+    """Warm every active ``MegaMoEGfx1250`` transport across ``token_counts``
+    before CUDA Graph capture so the megakernel compiles and lines up across
+    ranks ahead of capture rather than inside it."""
+    if not _MEGA_TRANSPORTS or not token_counts:
+        return
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.config import read_megakernel
+
+    if not read_megakernel():
+        return
+
+    # Fall back to scanning ``model`` only for transports that have no
+    # representative layer recorded in ``_MEGA_TRANSPORT_LAYERS``.
+    weights_by_mega: dict[
+        Any, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = {}
+    if any(key not in _MEGA_TRANSPORT_LAYERS for key in _MEGA_TRANSPORTS):
+        from atom.model_ops.moe import FusedMoE
+
+        for mod in model.modules():
+            if not isinstance(mod, FusedMoE):
+                continue
+            experts = mod.quant_method.fused_experts
+            if not isinstance(experts, MoriV2ModularKernel):
+                continue
+            mega = experts.prepare_finalize.mega
+            if mega is None or mega in weights_by_mega:
+                continue
+            weights_by_mega[mega] = _layer_weight_tuple(mod)
+
+    for key, mega in _MEGA_TRANSPORTS.items():
+        ep_size = int(mega.geometry.world_size)
+        max_tok = int(mega.geometry.max_tokens_per_rank)
+        arena_rows = max_tok * ep_size
+        layer = _MEGA_TRANSPORT_LAYERS.get(key)
+        weights = (
+            _layer_weight_tuple(layer)
+            if layer is not None
+            else weights_by_mega.get(mega)
+        )
+        for tok in sorted({min(int(t), max_tok) for t in token_counts if int(t) > 0}):
+            mega.warmup_compact_plan(
+                _shrinking_bound(tok * ep_size, arena_rows),
+                tok,
+                weights=weights,
+            )
+
+
 def close_mega_transports() -> None:
     """Close every MegaMoE this process built, newest first, then destroy the
     communicators ATOM created for them.
@@ -231,6 +294,7 @@ def close_mega_transports() -> None:
     transports = list(_MEGA_TRANSPORTS.values())
     communicators = list(_OWN_COMMUNICATORS)
     _MEGA_TRANSPORTS.clear()
+    _MEGA_TRANSPORT_LAYERS.clear()
     _OWN_COMMUNICATORS.clear()
     _BORROWED_COMMUNICATOR = None
     # Required order: each MegaMoE, newest first, then its DevComm, while their
@@ -561,6 +625,7 @@ class MoriV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
             combine_wire=_MEGA_COMBINE_WIRE,
             all2all_manager=self._all2all_manager,
         )
+        _MEGA_TRANSPORT_LAYERS.setdefault((self.mega.recipe, self.mega.geometry), layer)
 
     @staticmethod
     def combine_wire_for_step() -> str:
