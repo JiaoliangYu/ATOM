@@ -2007,14 +2007,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         """Disable side-stream shared experts under the gfx1250 megakernel:
         the megakernel occupies all CUs and waits on ``shared_ready`` before
         dispatch, so a side stream adds no overlap while disabling
-        ``Block.hc_ffn_fuse_quant``."""
+        ``Block.hc_ffn_fuse_quant``. Layers excluded by
+        ``AITER_MEGAKERNEL_MIN_EXPERTS`` (via AITER's
+        ``megakernel_admits_experts``) keep concurrent shared-expert overlap."""
         if self.is_gfx1250 and envs.ATOM_MORI_V2 and self.moe.use_mori_kernels:
             from aiter.ops.flydsl.kernels.mega_moe_gfx1250.config import (
+                megakernel_admits_experts,
                 read_megakernel,
             )
 
             if read_megakernel():
-                return False
+                return not megakernel_admits_experts(layer.global_num_experts)
         return True
 
     def _process_weight_layout_after_loading(self, layer) -> None:
